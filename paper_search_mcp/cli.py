@@ -17,6 +17,7 @@ from typing import Any, Dict, List
 
 from .config import get_env
 from .tool_cli import cmd_tool
+from . import institutional
 from .academic_platforms.arxiv import ArxivSearcher
 from .academic_platforms.pubmed import PubMedSearcher
 from .academic_platforms.biorxiv import BioRxivSearcher
@@ -351,6 +352,68 @@ async def cmd_read(args: argparse.Namespace) -> int:
         return 1
 
 
+async def _wait_for_enter() -> str:
+    return await asyncio.to_thread(sys.stdin.readline)
+
+
+def _print_display(info: "institutional.DisplayInfo") -> None:
+    print(info.describe(), file=sys.stderr)
+    if info.mode == "headless":
+        return
+    if sys.stdin.isatty():
+        print("Press Enter here when you are done (or close the browser tab).", file=sys.stderr)
+    else:
+        print(
+            "Waiting for the person: the window closes by itself once the CAPTCHA/login is done "
+            "and the article shows (or when it is closed, or the login timeout ends). No input is needed.",
+            file=sys.stderr,
+        )
+    sys.stderr.flush()
+
+
+async def cmd_login(args: argparse.Namespace) -> int:
+    print("Starting the login browser...", file=sys.stderr)
+    signal = _wait_for_enter() if sys.stdin.isatty() else None
+    try:
+        message = await institutional.login(
+            login_url=args.url or "",
+            timeout_seconds=args.timeout,
+            done_signal=signal,
+            on_display=_print_display,
+            success_url_pattern=args.success_url or "",
+            notify=not sys.stdin.isatty(),
+        )
+    except institutional.InstitutionalError as e:
+        print(json.dumps({"status": "error", "message": str(e)}))
+        return 1
+    ok = institutional.has_saved_session()
+    print(json.dumps({"status": "ok" if ok else "error", "message": message}))
+    return 0 if ok else 1
+
+
+async def cmd_fetch(args: argparse.Namespace) -> int:
+    result = await institutional.download(
+        args.identifier,
+        args.save_path,
+        interactive=args.interactive,
+        timeout_seconds=args.timeout,
+        on_display=_print_display,
+        done_signal_factory=_wait_for_enter if sys.stdin.isatty() else None,
+        login_timeout=args.login_timeout,
+        notify=not sys.stdin.isatty(),
+    )
+    print(json.dumps(result))
+    return 0 if result.get("status") == "ok" else 1
+
+
+async def cmd_session(args: argparse.Namespace) -> int:
+    if args.clear:
+        print(json.dumps({"status": "ok", "message": institutional.clear_session()}))
+    else:
+        print(json.dumps(institutional.session_status(), indent=2))
+    return 0
+
+
 async def cmd_sources(args: argparse.Namespace) -> int:
     print(json.dumps({"sources": sorted(_available_sources())}, indent=2))
     return 0
@@ -433,6 +496,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_tool.add_argument("--list", dest="list_tools", action="store_true")
     p_tool.add_argument("tool_args", nargs=argparse.REMAINDER)
 
+    # institutional access
+    p_login = sub.add_parser("login", help="Log in to your institution in a browser and save the session")
+    p_login.add_argument("--url", default="", help="Login page (default: PAPER_SEARCH_MCP_INSTITUTIONAL_LOGIN_URL)")
+    p_login.add_argument("--timeout", type=int, default=600, help="Seconds to wait for login (default: 600)")
+    p_login.add_argument("--success-url", default="",
+                         help="Regex; finish automatically when a page URL matches it")
+
+    p_fetch = sub.add_parser("fetch", help="Download a subscription PDF through the saved institutional session")
+    p_fetch.add_argument("identifier", help="DOI or article URL")
+    p_fetch.add_argument("-o", "--save-path", default="./downloads", help="Save directory (default: ./downloads)")
+    p_fetch.add_argument("-i", "--interactive", action="store_true",
+                         help="Open a login window if the session expired or a CAPTCHA appears, then retry")
+    p_fetch.add_argument("--timeout", type=int, default=90, help="Navigation timeout in seconds (default: 90)")
+    p_fetch.add_argument("--login-timeout", type=int, default=600,
+                         help="With --interactive: longest wait for you to log in / solve a CAPTCHA (default: 600)")
+
+    p_session = sub.add_parser("session", help="Show (or clear) the saved institutional session")
+    p_session.add_argument("--clear", action="store_true", help="Delete the saved profile and cookies")
+
     return parser
 
 
@@ -446,10 +528,31 @@ def main() -> None:
         "read": cmd_read,
         "sources": cmd_sources,
         "tool": cmd_tool,
+        "login": cmd_login,
+        "fetch": cmd_fetch,
+        "session": cmd_session,
     }
 
-    exit_code = asyncio.run(dispatch[args.command](args))
+    exit_code = asyncio.run(_run_cancellable(dispatch[args.command](args)))
     sys.exit(exit_code)
+
+
+async def _run_cancellable(coroutine: Any) -> int:
+    """Run a command; on SIGTERM/SIGHUP cancel it so browsers and Xvfb shut down cleanly."""
+    import signal
+
+    task = asyncio.ensure_future(coroutine)
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        try:
+            loop.add_signal_handler(sig, task.cancel)
+        except (NotImplementedError, RuntimeError, ValueError):
+            pass  # not supported on this platform / thread
+    try:
+        return await task
+    except asyncio.CancelledError:
+        print(json.dumps({"status": "error", "message": "Interrupted by a signal; cleaned up."}))
+        return 130
 
 
 if __name__ == "__main__":

@@ -70,6 +70,8 @@ def test_file_writing_tools_disclose_destructive_local_updates():
         "read_hal_paper",
         "read_iacr_paper",
         "read_medrxiv_paper",
+        "read_pmc_paper",
+        "read_pubmed_paper",
         "read_semantic_paper",
         "read_ssrn_paper",
         "read_zenodo_paper",
@@ -109,7 +111,6 @@ def test_non_writing_read_tools_are_annotated_read_only():
         "read_dblp_paper",
         "read_openalex_paper",
         "read_openaire_paper",
-        "read_pubmed_paper",
         "read_scopus_paper",
     }
 

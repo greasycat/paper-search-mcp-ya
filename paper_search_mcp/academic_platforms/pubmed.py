@@ -101,36 +101,55 @@ class PubMedSearcher(PaperSource):
         return papers
 
     def download_pdf(self, paper_id: str, save_path: str) -> str:
-        """Attempt to download a paper's PDF from PubMed.
+        """Download a PubMed paper's free full text from PubMed Central, if it has one.
+
+        The PMID is mapped to a PMCID with the NCBI ID converter, and the PDF is
+        fetched from PMC (through a browser when PMC requires it).
 
         Args:
             paper_id: PubMed ID (PMID)
             save_path: Directory to save the PDF
 
         Returns:
-            str: Error message indicating PDF download is not supported
-        
+            str: Path to the downloaded PDF
+
         Raises:
-            NotImplementedError: Always raises this error as PubMed doesn't provide direct PDF access
+            NotImplementedError: The paper has no PubMed Central copy, so PubMed
+                cannot provide a PDF (use the DOI with the publisher instead).
         """
-        message = ("PubMed does not provide direct PDF downloads. "
-                  "Please use the paper's DOI or URL to access the publisher's website.")
-        raise NotImplementedError(message)
+        from .. import pmc_browser
+        from .pmc import PMCSearcher
+
+        pmcid = pmc_browser.resolve_pmcid(str(paper_id))
+        if not pmcid:
+            raise NotImplementedError(
+                "PubMed does not provide direct PDF downloads and this paper has no PubMed Central copy. "
+                "Please use the paper's DOI or URL to access the publisher's website."
+            )
+        return PMCSearcher().download_pdf(pmcid, save_path)
 
     def read_paper(self, paper_id: str, save_path: str = "./downloads") -> str:
-        """Attempt to read and extract text from a PubMed paper.
+        """Read a PubMed paper's full text from its PubMed Central copy, if it has one.
 
         Args:
             paper_id: PubMed ID (PMID)
-            save_path: Directory for potential PDF storage (unused)
+            save_path: Directory for the downloaded PDF
 
         Returns:
-            str: Error message indicating PDF reading is not supported
+            str: Extracted text, or a message saying why it is not available
         """
-        message = ("PubMed papers cannot be read directly through this tool. "
-                  "Only metadata and abstracts are available through PubMed's API. "
-                  "Please use the paper's DOI or URL to access the full text on the publisher's website.")
-        return message
+        try:
+            pdf_path = self.download_pdf(paper_id, save_path)
+        except NotImplementedError:
+            return ("PubMed papers cannot be read directly through this tool when they have no "
+                    "PubMed Central copy. Only metadata and abstracts are available through PubMed's API. "
+                    "Please use the paper's DOI or URL to access the full text on the publisher's website.")
+        except Exception as e:
+            return f"Failed to read PubMed paper {paper_id} from PubMed Central: {e}"
+
+        from pypdf import PdfReader
+        reader = PdfReader(pdf_path)
+        return "\n".join(page.extract_text() or "" for page in reader.pages)
 
 if __name__ == "__main__":
     # 测试 PubMedSearcher 的功能

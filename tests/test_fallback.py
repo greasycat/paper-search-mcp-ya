@@ -137,6 +137,10 @@ class TestDownloadWithFallback(unittest.TestCase):
                 "resolve_best_pdf_url",
                 return_value=None,
             ),
+            patch(
+                "paper_search_mcp.institutional.has_saved_session",
+                return_value=False,
+            ),
         ):
             result = asyncio.run(
                 server.download_with_fallback(
@@ -148,6 +152,41 @@ class TestDownloadWithFallback(unittest.TestCase):
                 )
             )
         self.assertIn("OA fallback chain", result)
+
+    def _institutional_chain(self, matches):
+        return (
+            patch.object(server.arxiv_searcher, "download_pdf", side_effect=Exception("primary failed")),
+            patch("paper_search_mcp.server._try_repository_fallback", new=AsyncMock(return_value=(None, "repo failed"))),
+            patch.object(server.unpaywall_resolver, "resolve_best_pdf_url", return_value=None),
+            patch("paper_search_mcp.institutional.has_saved_session", return_value=True),
+            patch("paper_search_mcp.institutional.download",
+                  new=AsyncMock(return_value={"status": "ok", "path": "/tmp/inst.pdf"})),
+            patch("paper_search_mcp.server.os.path.isfile", return_value=True),
+            patch("paper_search_mcp.server._pdf_matches_expected", return_value=matches),
+            patch("paper_search_mcp.server.os.remove"),
+        )
+
+    def test_institutional_used_before_scihub(self):
+        patches = self._institutional_chain(matches=True)
+        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], patches[7], \
+             patch("paper_search_mcp.server.SciHubFetcher.download_pdf", side_effect=AssertionError("Sci-Hub should not be called")):
+            result = asyncio.run(
+                server.download_with_fallback(
+                    source="arxiv", paper_id="1234.5678", doi="10.1000/test", title="test",
+                )
+            )
+        self.assertEqual(result, "/tmp/inst.pdf")
+
+    def test_institutional_pdf_that_does_not_match_is_discarded(self):
+        patches = self._institutional_chain(matches=False)
+        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], patches[7] as remove:
+            result = asyncio.run(
+                server.download_with_fallback(
+                    source="arxiv", paper_id="1234.5678", doi="10.1000/test", title="test", use_scihub=False,
+                )
+            )
+        self.assertIn("institutional: downloaded PDF content did not match", result)
+        remove.assert_called_once_with("/tmp/inst.pdf")
 
     def test_title_is_propagated_to_repository_validation(self):
         captured = {}

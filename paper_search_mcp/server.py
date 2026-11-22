@@ -44,6 +44,7 @@ from .academic_platforms.unpaywall import UnpaywallResolver, UnpaywallSearcher
 from .academic_platforms.zenodo import ZenodoSearcher
 from .config import get_env, load_env_file
 from .search_cache import SearchCache, search_key
+from . import institutional, pmc_browser
 
 # Initialize MCP server
 mcp = FastMCP("paper_search_server")
@@ -873,18 +874,58 @@ async def download_arxiv(paper_id: str, save_path: str = "./downloads") -> str:
 
 @mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": True, "openWorldHint": True})
 async def download_pubmed(paper_id: str, save_path: str = "./downloads") -> str:
-    """Attempt to download PDF of a PubMed paper.
+    """Download the free full-text PDF of a PubMed paper from PubMed Central, if it has a PMC copy.
 
     Args:
         paper_id: PubMed ID (PMID).
         save_path: Directory to save the PDF (default: './downloads').
     Returns:
-        str: Message indicating that direct PDF download is not supported.
+        str: Path to the PDF, or a message explaining why none is available.
     """
     try:
-        return pubmed_searcher.download_pdf(paper_id, save_path)
+        return await asyncio.to_thread(pubmed_searcher.download_pdf, paper_id, save_path)
     except NotImplementedError as e:
         return str(e)
+    except Exception as e:
+        return f"PubMed Central download failed: {e}"
+
+
+@mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": True, "openWorldHint": True})
+async def download_pmc(identifier: str, save_path: str = "./downloads") -> str:
+    """Download an open-access PDF from NIH PubMed Central (PMC) using a real browser.
+
+    PMC blocks plain HTTP downloads, so this opens the PDF in a browser and waits for PMC's
+    "Preparing to download" check. No login is needed.
+
+    Args:
+        identifier: PMCID (PMC1234567), PMID, DOI, or a PMC/PubMed URL.
+        save_path: Directory to save the PDF (default: './downloads').
+    Returns:
+        str: Path to the PDF, or a message starting with the status (not_found, captcha_required, error).
+    """
+    result = await pmc_browser.download_pmc(identifier, save_path)
+    if result.get("status") == "ok":
+        return result["path"]
+    return f"{result.get('status')}: {result.get('message')}"
+
+
+@mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": True, "openWorldHint": True})
+async def read_pmc_paper(identifier: str, save_path: str = "./downloads") -> str:
+    """Download a PubMed Central paper with the browser and return its text.
+
+    Args:
+        identifier: PMCID (PMC1234567), PMID, DOI, or a PMC/PubMed URL.
+        save_path: Directory where the PDF is saved (default: './downloads').
+    Returns:
+        str: Extracted text, or an error message.
+    """
+    result = await pmc_browser.download_pmc(identifier, save_path)
+    if result.get("status") != "ok":
+        return f"{result.get('status')}: {result.get('message')}"
+    from pypdf import PdfReader
+
+    reader = await asyncio.to_thread(PdfReader, result["path"])
+    return "\n".join(page.extract_text() or "" for page in reader.pages)
 
 
 @mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": True, "openWorldHint": True})
@@ -943,17 +984,17 @@ async def read_arxiv_paper(paper_id: str, save_path: str = "./downloads") -> str
         return ""
 
 
-@mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})
+@mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": True, "openWorldHint": True})
 async def read_pubmed_paper(paper_id: str, save_path: str = "./downloads") -> str:
-    """Read and extract text content from a PubMed paper.
+    """Read a PubMed paper's full text from its PubMed Central copy, if it has one.
 
     Args:
         paper_id: PubMed ID (PMID).
-        save_path: Directory where the PDF would be saved (unused).
+        save_path: Directory where the PDF is saved (default: './downloads').
     Returns:
-        str: Message indicating that direct paper reading is not supported.
+        str: Extracted text, or a message explaining why it is not available.
     """
-    return pubmed_searcher.read_paper(paper_id, save_path)
+    return await asyncio.to_thread(pubmed_searcher.read_paper, paper_id, save_path)
 
 
 @mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": True, "openWorldHint": True})
@@ -1171,8 +1212,9 @@ async def download_with_fallback(
     save_path: str = "./downloads",
     use_scihub: bool = False,
     scihub_base_url: str = "https://sci-hub.se",
+    use_institutional: bool = True,
 ) -> str:
-    """Try source-native download, OA repositories, Unpaywall, then optional Sci-Hub.
+    """Try source-native download, OA repositories, Unpaywall, institutional access, then optional Sci-Hub.
 
     Args:
         source: Source name (arxiv, biorxiv, medrxiv, iacr, semantic, crossref, pubmed, pmc, core, europepmc, citeseerx, doaj, base, zenodo, hal, ssrn).
@@ -1182,6 +1224,8 @@ async def download_with_fallback(
         save_path: Directory to save downloaded files.
         use_scihub: Whether to fallback to Sci-Hub after OA attempts fail. Disabled by default.
         scihub_base_url: Sci-Hub mirror URL for fallback.
+        use_institutional: Try the saved institutional browser session (needs a DOI and a prior
+            institutional_login). Runs headless and never prompts for login.
     Returns:
         Download path on success or explanatory error message.
     """
@@ -1249,6 +1293,23 @@ async def download_with_fallback(
     else:
         attempt_errors.append("unpaywall: DOI not provided")
 
+    if use_institutional and normalized_doi:
+        if institutional.has_saved_session():
+            inst_result = await institutional.download(normalized_doi, save_path)
+            inst_path = inst_result.get("path", "")
+            if inst_result.get("status") == "ok" and os.path.isfile(inst_path):
+                if await asyncio.to_thread(_pdf_matches_expected, inst_path, title, doi):
+                    return inst_path
+                attempt_errors.append("institutional: downloaded PDF content did not match the requested paper")
+                try:
+                    os.remove(inst_path)
+                except OSError as exc:
+                    logger.warning("Could not remove unverified institutional download %s: %s", inst_path, exc)
+            else:
+                attempt_errors.append(f"institutional: {inst_result.get('message', 'failed')}")
+        else:
+            attempt_errors.append("institutional: no saved session (run institutional_login)")
+
     if not use_scihub:
         return "Download failed after OA fallback chain. Details: " + " | ".join(attempt_errors)
 
@@ -1278,6 +1339,108 @@ async def download_with_fallback(
             )
 
     return "Download failed after OA fallback chain and Sci-Hub fallback. Details: " + " | ".join(attempt_errors)
+
+
+@mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True})
+async def institutional_login(
+    login_url: str = "",
+    timeout_seconds: int = 900,
+    success_url_pattern: str = "",
+) -> Dict[str, Any]:
+    """Open a browser so the user can log in to their institution (SSO, EZproxy, OpenAthens, MFA) or solve a CAPTCHA by hand.
+
+    Returns right away. On a desktop a browser window opens; without one, the browser runs in a
+    virtual display (Xvfb) and the result gives a noVNC URL (open it in a web browser) and a VNC
+    address. Show these to the user. When the user says they are done, call
+    institutional_login_finish. Cookies and the browser profile are saved, so later downloads
+    reuse the session (and any CAPTCHA clearance) until it expires.
+    Only call this when the user asks to log in, or a download reports login_required or
+    captcha_required (then pass that result's URL as login_url).
+
+    Args:
+        login_url: Page to open. Defaults to PAPER_SEARCH_MCP_INSTITUTIONAL_LOGIN_URL.
+        timeout_seconds: Close the login window after this long (default 900).
+        success_url_pattern: Optional regex; the login ends by itself when a page URL matches it.
+    Returns:
+        status ("started", "in_progress", "finished", "error"), message, and view (display, novnc_url, vnc).
+    """
+    try:
+        return await institutional.start_login(login_url, timeout_seconds, success_url_pattern)
+    except institutional.InstitutionalError as exc:
+        return {"status": "error", "message": str(exc)}
+
+
+@mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True})
+async def institutional_login_wait(timeout_seconds: int = 120) -> Dict[str, Any]:
+    """Wait for the user to finish the login / CAPTCHA window opened by institutional_login.
+
+    The window closes by itself once the CAPTCHA or login is done and the article or PDF shows.
+    Blocks for at most timeout_seconds (capped at 300). Returns status "finished" (then retry the
+    download) or "waiting" (call again to keep waiting). Use this when the user is not in the
+    conversation (e.g. inside a subagent): the user gets a desktop notification with the link.
+
+    Args:
+        timeout_seconds: Longest time to block in this call (default 120, max 300).
+    """
+    return await institutional.wait_login(min(max(1, timeout_seconds), 300))
+
+
+@mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True})
+async def institutional_login_finish() -> str:
+    """Finish the login window opened by institutional_login (after the user says they have logged in) and save the session."""
+    return await institutional.finish_login()
+
+
+@mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": True, "openWorldHint": True})
+async def download_institutional(
+    identifier: str,
+    save_path: str = "./downloads",
+    interactive: bool = False,
+    wait_seconds: int = 0,
+) -> str:
+    """Download a subscription PDF through the user's saved institutional login session.
+
+    Args:
+        identifier: DOI (10.xxxx/..., doi:..., https://doi.org/...) or article URL.
+        save_path: Directory to save the PDF.
+        interactive: If the session has expired or the publisher shows a CAPTCHA, open a login
+            window for the user right away (same as calling institutional_login with the
+            failing URL) and notify the user. Then wait with institutional_login_wait and retry.
+        wait_seconds: With interactive, wait up to this long (max 300) for the user in this same
+            call, and retry the download automatically once they are done.
+    Returns:
+        PDF path on success; otherwise a message starting with the status
+        (login_required, captcha_required, not_found, error).
+    """
+    result = await institutional.download(identifier, save_path)
+    status = result.get("status")
+    if status == "ok":
+        return result["path"]
+    message = f"{status}: {result.get('message')}"
+    if interactive and status in ("login_required", "captcha_required"):
+        started = await institutional.start_login(login_url=result.get("url", ""))
+        message += f"\nOpened a login window: {started.get('message')}"
+        if wait_seconds > 0 and started.get("status") in ("started", "in_progress"):
+            waited = await institutional.wait_login(min(wait_seconds, 300))
+            if waited.get("status") != "finished":
+                return message + f"\n{waited.get('message')}"
+            retry = await institutional.download(identifier, save_path)
+            if retry.get("status") == "ok":
+                return retry["path"]
+            return f"{retry.get('status')}: {retry.get('message')}"
+    return message
+
+
+@mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})
+async def institutional_session_status() -> Dict[str, Any]:
+    """Report the saved institutional session (cookie count, domains, last login, expiries). No browser is opened."""
+    return institutional.session_status()
+
+
+@mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": True, "openWorldHint": True})
+async def institutional_logout() -> str:
+    """Delete the saved institutional browser profile and cookies."""
+    return institutional.clear_session()
 
 
 @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})

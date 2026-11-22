@@ -14,6 +14,8 @@ A Model Context Protocol (MCP) server for searching and downloading academic pap
 - [MCP Authorization Compatibility](#mcp-authorization-compatibility)
 - [Features](#features)
 - [Source Strategy](#source-strategy)
+- [Institutional Access (Playwright)](#institutional-access-playwright)
+- [NIH PubMed Central Downloads (Browser)](#nih-pubmed-central-downloads-browser)
 - [Sci-Hub Notice](#sci-hub-notice)
 - [Installation](#installation)
   - [Claude Code (Skill)](#claude-code-skill--recommended-for-claude-code-users)
@@ -66,7 +68,7 @@ Enable it with `--auth oauth` or `PAPER_SEARCH_MCP_AUTH=oauth` and the explicit 
 - **Free-First Design**: Open and public sources are prioritized before any optional commercial or restricted integrations.
 - **Optional API-Key Enhancement**: Sources like Semantic Scholar can work better with a user-provided API key, but are not intended to force paid usage.
 - **Discovery + Retrieval Workflow**: Google Scholar and Crossref can be used for discovery and DOI backfilling, while open repositories and publisher links are used for lawful full-text resolution where available.
-- **OA-First Fallback Chain**: `download_with_fallback` now follows source-native download → OpenAIRE/CORE/Europe PMC/PMC discovery → Unpaywall DOI resolution → optional Sci-Hub.
+- **OA-First Fallback Chain**: `download_with_fallback` now follows source-native download → OpenAIRE/CORE/Europe PMC/PMC discovery → Unpaywall DOI resolution → saved institutional session (if logged in) → optional Sci-Hub.
 - **Bounded reference lookups**: [OpenAlex references and citing papers](docs/OPENALEX_RELATIONSHIPS.md) from a DOI or OpenAlex ID, with explicit budgets and truncation metadata.
 - **MCP Integration**: Compatible with MCP clients for LLM context enhancement.
 - **DeepSeek Harness (DSH) Integration**: A dsh profile bundle (clone the repo, `npx @deepseek-ai/dsh@0.2.0-rc.2 plugin --profile web add link:./dsh`) exposing every tool as `mcp__paper-search__*`, with an optional guidance skill.
@@ -238,6 +240,72 @@ Additional public-source connectors are integrated into the MCP server:
 - `unpaywall`: DOI-centric OA metadata source for standalone lookup (`search_unpaywall`) and fallback URL resolution.
 
 SSRN integration remains compliance-first: it only attempts direct public PDF links exposed by SSRN pages. If login/restricted delivery is required, the connector returns a clear message instead of bypassing access controls.
+
+## Institutional Access (Playwright)
+
+If your university or library subscribes to a journal, you can download its PDFs through your own institutional login. You log in once, by hand, in a real browser (SSO, Shibboleth, EZproxy, OpenAthens and MFA all work, because you complete them yourself). Later downloads reuse that session until your institution expires it.
+
+```bash
+pip install 'paper-search-mcp[institutional]'   # or: uv sync --extra institutional
+playwright install chromium
+# Recommended (headed browser without a desktop + remote login view):
+#   Debian/Ubuntu: apt install xvfb x11vnc novnc     Arch: pacman -S xorg-server-xvfb x11vnc novnc
+
+# .env
+PAPER_SEARCH_MCP_INSTITUTIONAL_LOGIN_URL=https://login.ezproxy.example.edu/login
+PAPER_SEARCH_MCP_INSTITUTIONAL_PROXY_PREFIX=https://login.ezproxy.example.edu/login?url=   # optional, EZproxy only
+
+paper-search login                      # log in, then press Enter (or close the browser tab)
+paper-search fetch 10.1016/j.cell.2020.01.001 -o ./downloads
+paper-search fetch <doi> --interactive  # if the session expired or a CAPTCHA appears, open the login view, then retry
+paper-search session                    # show saved session info; --clear deletes it
+```
+
+MCP tools: `institutional_login` (returns at once with where to log in), `institutional_login_finish`, `download_institutional`, `institutional_session_status`, `institutional_logout`. `download_with_fallback` also tries the saved session (never prompts) after Unpaywall and before Sci-Hub when a DOI is given; set `use_institutional=false` to skip it.
+
+### Without a desktop: Xvfb + noVNC
+
+If there is no desktop session (SSH, a server), or `PAPER_SEARCH_MCP_INSTITUTIONAL_LOGIN_DISPLAY=xvfb`, the login browser runs in a virtual X display (Xvfb). x11vnc and noVNC make it reachable. `paper-search login` and `institutional_login` print a URL such as `http://localhost:6080/vnc.html?autoconnect=1&resize=scale`: open it in any web browser (or point a VNC viewer at `127.0.0.1:5900`), log in, then press Enter / call `institutional_login_finish`. On a remote host, tunnel it: `ssh -L 6080:localhost:6080 host`.
+
+VNC listens on `127.0.0.1` by default. Anyone who can connect controls a browser logged in as you, so if you change `PAPER_SEARCH_MCP_INSTITUTIONAL_VNC_HOST`, also set `PAPER_SEARCH_MCP_INSTITUTIONAL_VNC_PASSWORD`.
+
+Downloads also run headed inside Xvfb by default (`PAPER_SEARCH_MCP_INSTITUTIONAL_BROWSER_MODE=auto`), because publisher bot checks flag headless Chromium much more often.
+
+### CAPTCHAs and bot checks
+
+CAPTCHAs are not solved automatically. Publishers use them to stop bulk downloading, and setting off their abuse detection can suspend access for your whole institution. Instead:
+
+- The browser avoids most checks: headed (Xvfb), no automation flags, the same User-Agent for login and downloads, and a persistent profile.
+- Checks that clear by themselves (Cloudflare "Just a moment...") are waited out (`PAPER_SEARCH_MCP_INSTITUTIONAL_CHALLENGE_WAIT`, default 20 s).
+- Anything else (e.g. a Turnstile "Verify you are human" box, reCAPTCHA, hCaptcha) returns `captcha_required` with the URL. Solve it once by hand with `paper-search fetch <doi> --interactive` or `institutional_login(login_url=<that URL>)`. The clearance cookie is saved with the session and reused until it expires. Use the same browser (mode, channel or executable) for login and downloads, because clearance cookies are tied to the browser and IP address.
+
+### Using it from AI agents and subagents
+
+A login or CAPTCHA can need the user while an agent, or a subagent whose output the user cannot see yet, is running. The tools are built so the agent can wait instead of stalling:
+
+- **The window finishes by itself.** Once a CAPTCHA or login form has been shown, the window closes as soon as the article or PDF appears, and the saved session is then used for the retry. Nobody has to press Enter or call a finish tool. (It never auto-closes on a page that needed no action.)
+- **The user is told out-of-band.** A desktop notification (`notify-send`, disable with `PAPER_SEARCH_MCP_INSTITUTIONAL_NOTIFY=false`) and the file `human_needed.json` in the profile directory carry the noVNC link while the user is needed.
+- **MCP: wait in bounded steps.** `download_institutional(..., interactive=true)` opens the window and returns. Then call `institutional_login_wait(timeout_seconds=120)` until it returns `finished` (each call blocks at most 300 s, below MCP tool time limits), and retry the download. `download_institutional(..., interactive=true, wait_seconds=300)` does all of that in one call.
+- **CLI:** `paper-search fetch <id> --interactive` blocks until the user is done (up to `--login-timeout`, default 600 s), needs no input when not on a terminal, and reports how the wait ended in the `interactive` field. Agents should run it in the background or with a long command timeout.
+- **No orphans.** If the command is killed (for example by an agent's timeout), Xvfb, x11vnc, websockify and the browser are stopped too, including after `kill -9` on Linux.
+
+### How the session is kept
+
+The browser uses a persistent Chromium profile, which keeps long-lived cookies, localStorage and "remember this device" state. Chromium deletes *session* cookies (for example `_shibsession_*` and EZproxy cookies) when it closes, so a profile alone often means logging in again. For that reason, all cookies are also saved to `storage_state.json` during login and after each download, and added back at each launch. The data is stored in `~/.local/share/paper-search-mcp/institutional/` (change it with `PAPER_SEARCH_MCP_INSTITUTIONAL_PROFILE_DIR`), with mode `0700`/`0600`. It contains live credentials for your account, so do not share or commit it.
+
+**Notes.**
+- Only one process can use the profile at a time; downloads are refused while a login window is open.
+- If downloads return `not_found` or keep hitting checks, try a real browser: `PAPER_SEARCH_MCP_INSTITUTIONAL_BROWSER_CHANNEL=chrome` or `PAPER_SEARCH_MCP_INSTITUTIONAL_BROWSER_EXECUTABLE=/usr/bin/chromium`.
+- Use this only for content your institution licenses to you, and follow its terms and the publisher's (for example, no bulk downloading).
+
+## NIH PubMed Central Downloads (Browser)
+
+PubMed Central (PMC) now refuses PDF downloads from plain HTTP clients (HTTP 403) and shows browsers a short "Preparing to download..." check first. With the `institutional` extra installed, PMC PDFs are fetched through a real browser (headed in Xvfb if available, otherwise headless). PMC is open access, so no login is needed, and a throwaway browser context is used instead of your institutional profile.
+
+- `download_pmc` / `read_pmc_paper` (MCP) accept a PMCID, PMID, DOI, or a PMC/PubMed URL. PMIDs and DOIs are mapped to a PMCID with the NCBI ID converter.
+- `download_pubmed` / `read_pubmed_paper` and `paper-search download pubmed <PMID>` now return the PMC copy when the paper has one. Papers without a PMC copy still report that PubMed has no PDF.
+- `paper-search download pmc <PMCID>` and the `pmc` step of `download_with_fallback` try a direct download first, then the browser.
+- Only a PDF served from the requested article's own PMC path is accepted, so a PDF linked from the article (for example in its references) is never saved instead.
 
 ## Sci-Hub Notice
 

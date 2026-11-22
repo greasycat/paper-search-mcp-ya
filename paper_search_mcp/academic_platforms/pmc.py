@@ -153,8 +153,8 @@ class PMCSearcher(PaperSource):
                 title=title,
                 authors=authors,
                 abstract='',
-                url=f"https://www.ncbi.nlm.nih.gov/pmc/articles/{pmcid}/",
-                pdf_url=f"https://www.ncbi.nlm.nih.gov/pmc/articles/{pmcid}/pdf/",
+                url=f"https://pmc.ncbi.nlm.nih.gov/articles/{pmcid}/",
+                pdf_url=f"https://pmc.ncbi.nlm.nih.gov/articles/{pmcid}/pdf/",
                 published_date=pub_date,
                 source='pmc',
                 categories=[journal] if journal else [],
@@ -285,8 +285,12 @@ class PMCSearcher(PaperSource):
         """
         Download PDF of a PMC open access article.
 
+        PMC now rejects plain HTTP clients for PDFs (403 / a JavaScript
+        proof-of-work page), so after a quick direct attempt this falls back to
+        a real browser (needs the ``institutional`` extra: Playwright).
+
         Args:
-            paper_id: PMCID (e.g., 'PMC1234567')
+            paper_id: PMCID (e.g. 'PMC1234567'); a PMID, DOI or PMC URL also works.
             save_path: Directory to save the PDF
 
         Returns:
@@ -295,46 +299,51 @@ class PMCSearcher(PaperSource):
         Raises:
             Exception: If download fails
         """
-        try:
-            # Ensure PMCID format
-            if not paper_id.startswith('PMC'):
-                paper_id = f"PMC{paper_id}"
+        from .. import pmc_browser
 
-            pdf_url = f"https://www.ncbi.nlm.nih.gov/pmc/articles/{paper_id}/pdf/"
+        raw_id = str(paper_id).strip()
+        pmcid = raw_id.upper() if raw_id.upper().startswith('PMC') else None
+        if pmcid is None and raw_id.isdigit() and len(raw_id) <= 8:
+            # Bare numbers were historically treated as PMC numbers.
+            pmcid = f"PMC{raw_id}"
 
-            # Create save directory if it doesn't exist
-            save_dir = Path(save_path)
-            save_dir.mkdir(parents=True, exist_ok=True)
+        direct_error = ""
+        if pmcid:
+            try:
+                return self._download_direct(pmcid, save_path)
+            except Exception as e:
+                direct_error = str(e)
+                logger.info(f"Direct PMC download failed for {pmcid} ({e}); trying the browser")
 
-            # Download PDF
-            response = self.session.get(pdf_url, timeout=60)
-            response.raise_for_status()
+        if not pmc_browser.playwright_available():
+            raise Exception(
+                f"Error downloading PMC PDF for {raw_id}: {direct_error or 'direct download not possible'}. "
+                "PMC blocks non-browser downloads; install the browser fallback: "
+                "pip install 'paper-search-mcp[institutional]' && playwright install chromium"
+            )
 
-            # Check if response is actually a PDF
-            content_type = response.headers.get('Content-Type', '')
-            if 'pdf' not in content_type.lower():
-                # Might be an HTML page indicating no PDF available
-                raise ValueError(f"PMC article {paper_id} does not have an open access PDF")
+        result = pmc_browser.download_pmc_sync(pmcid or raw_id, save_path)
+        if result.get("status") == "ok":
+            logger.info(f"Downloaded PMC PDF via browser to {result['path']}")
+            return result["path"]
+        raise Exception(f"Error downloading PMC PDF for {raw_id}: {result.get('message')}")
 
-            # Generate filename
-            filename = f"{paper_id}.pdf"
-            filepath = save_dir / filename
+    def _download_direct(self, pmcid: str, save_path: str) -> str:
+        """Plain HTTP download (works only when PMC does not challenge the client)."""
+        pdf_url = f"https://pmc.ncbi.nlm.nih.gov/articles/{pmcid}/pdf/"
+        save_dir = Path(save_path)
+        save_dir.mkdir(parents=True, exist_ok=True)
 
-            # Save PDF
-            with open(filepath, 'wb') as f:
-                f.write(response.content)
+        response = self.session.get(pdf_url, timeout=60, headers={'Accept': 'application/pdf'})
+        response.raise_for_status()
+        if not response.content.startswith(b'%PDF'):
+            raise ValueError(f"PMC returned {response.headers.get('Content-Type', 'non-PDF content')}, not a PDF")
 
-            logger.info(f"Downloaded PMC PDF to {filepath}")
-            return str(filepath)
-
-        except requests.RequestException as e:
-            error_msg = f"Failed to download PMC PDF for {paper_id}: {e}"
-            logger.error(error_msg)
-            raise Exception(error_msg)
-        except Exception as e:
-            error_msg = f"Error downloading PMC PDF for {paper_id}: {e}"
-            logger.error(error_msg)
-            raise Exception(error_msg)
+        filepath = save_dir / f"{pmcid}.pdf"
+        with open(filepath, 'wb') as f:
+            f.write(response.content)
+        logger.info(f"Downloaded PMC PDF to {filepath}")
+        return str(filepath)
 
     def read_paper(self, paper_id: str, save_path: str = "./downloads") -> str:
         """

@@ -67,6 +67,20 @@ key. The existing `search`, `download`, `read`, and `sources` commands are
 unchanged. Tool calls keep the MCP tools' source selection and timeout behavior;
 Sci-Hub fallback remains opt-in through `--use-scihub`.
 
+### Subscription papers and PubMed Central (browser; needs the `institutional` extra: `uv tool install 'paper-search-mcp[institutional]'` then `playwright install chromium`)
+```bash
+paper-search download pmc <PMCID|PMID|DOI> [-o ./downloads]   # NIH PMC, no login
+paper-search fetch <DOI|URL> --interactive [-o ./downloads]  # institutional session
+```
+`fetch --interactive` may have to wait for the **user** to log in or solve a CAPTCHA in a browser window
+(on their desktop, or via a noVNC link it prints; they also get a desktop notification). It then finishes
+by itself, with no input needed, once the article shows. This can take minutes, so:
+- Run it with `run_in_background` (or a Bash timeout above `--login-timeout`, default 600 s) and wait
+  for it to finish. Do not run it in the foreground with the default 2-minute timeout.
+- Never try to solve a CAPTCHA or drive the browser/X display yourself.
+- If you can talk to the user, relay the noVNC link from its stderr.
+- `status` values: `ok`, `login_required` / `captcha_required` (without `--interactive`), `not_found`, `error`.
+
 ## Output
 
 `search` and `download` return JSON. `read` returns plain text. Config warnings go to stderr and can be ignored.
