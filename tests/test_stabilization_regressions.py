@@ -7,7 +7,7 @@ import pytest
 from paper_search_mcp.academic_platforms.arxiv import ArxivSearcher
 from paper_search_mcp.academic_platforms.google_scholar import GoogleScholarSearcher
 from paper_search_mcp.academic_platforms.hal import HALSearcher
-from paper_search_mcp.academic_platforms.sci_hub import SciHubFetcher
+from paper_search_mcp.academic_platforms.custom_provider import CustomProviderFetcher
 from paper_search_mcp.academic_platforms.semantic import (
     SemanticScholarRequestError,
     SemanticSearcher,
@@ -116,8 +116,8 @@ def test_semantic_search_surfaces_api_error():
         searcher.search("cryptography", max_results=1)
 
 
-def test_scihub_relative_pdf_uses_redirected_host(tmp_path):
-    fetcher = SciHubFetcher(output_dir=str(tmp_path))
+def test_custom_provider_relative_pdf_uses_redirected_host(tmp_path):
+    fetcher = CustomProviderFetcher(output_dir=str(tmp_path))
     response = SimpleNamespace(
         status_code=200,
         url="https://working-mirror.example/article/10.1000/test",

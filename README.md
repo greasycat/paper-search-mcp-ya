@@ -16,7 +16,7 @@ A Model Context Protocol (MCP) server for searching and downloading academic pap
 - [Source Strategy](#source-strategy)
 - [Institutional Access (Playwright)](#institutional-access-playwright)
 - [NIH PubMed Central Downloads (Browser)](#nih-pubmed-central-downloads-browser)
-- [Sci-Hub Notice](#sci-hub-notice)
+- [Custom Provider Notice](#custom-provider-notice)
 - [Installation](#installation)
   - [Claude Code (Skill)](#claude-code-skill--recommended-for-claude-code-users)
   - [Method 1 — Smithery](#method-1--smithery-one-command-recommended-for-claude-desktop)
@@ -62,13 +62,13 @@ Enable it with `--auth oauth` or `PAPER_SEARCH_MCP_AUTH=oauth` and the explicit 
 - **Two-Layer Architecture**:
   - **Layer 1 (Unified Tooling)**: High-level `search_papers` for multi-source concurrent search & deduplication, and `download_with_fallback` relying on publisher open access links with sequential fallbacks.
   - **Layer 2 (Platform Connectors)**: Modular connectors for specific academic platforms (arXiv, PubMed, bioRxiv, Semantic Scholar, etc.) equipped with intelligent DOI extraction via regex text analysis or API fields.
-- **Multi-Source Support**: Search and download papers from arXiv, PubMed, bioRxiv, medRxiv, Google Scholar, IACR ePrint Archive, Semantic Scholar, Crossref, OpenAlex, PubMed Central (PMC), CORE, Europe PMC, dblp, OpenAIRE, CiteSeerX, DOAJ, BASE, Zenodo, HAL, SSRN, OpenReview, Unpaywall (DOI lookup), and optional Sci-Hub workflows.
+- **Multi-Source Support**: Search and download papers from arXiv, PubMed, bioRxiv, medRxiv, Google Scholar, IACR ePrint Archive, Semantic Scholar, Crossref, OpenAlex, PubMed Central (PMC), CORE, Europe PMC, dblp, OpenAIRE, CiteSeerX, DOAJ, BASE, Zenodo, HAL, SSRN, OpenReview, Unpaywall (DOI lookup), and optional custom provider workflows.
 - **Opt-in Fast Search**: CLI search keeps broad coverage by default. Use `-s fast` (OpenAlex, Crossref, arXiv, PubMed, Europe PMC) or `-s fastest` (OpenAlex and Crossref) when lower latency matters more than coverage.
 - **Standardized Output**: Papers are returned in a consistent dictionary format via the `Paper` class.
 - **Free-First Design**: Open and public sources are prioritized before any optional commercial or restricted integrations.
 - **Optional API-Key Enhancement**: Sources like Semantic Scholar can work better with a user-provided API key, but are not intended to force paid usage.
 - **Discovery + Retrieval Workflow**: Google Scholar and Crossref can be used for discovery and DOI backfilling, while open repositories and publisher links are used for lawful full-text resolution where available.
-- **OA-First Fallback Chain**: `download_with_fallback` now follows source-native download → OpenAIRE/CORE/Europe PMC/PMC discovery → Unpaywall DOI resolution → saved institutional session (if logged in) → optional Sci-Hub.
+- **OA-First Fallback Chain**: `download_with_fallback` now follows source-native download → OpenAIRE/CORE/Europe PMC/PMC discovery → Unpaywall DOI resolution → saved institutional session (if logged in) → optional custom provider.
 - **Bounded reference lookups**: [OpenAlex references and citing papers](docs/OPENALEX_RELATIONSHIPS.md) from a DOI or OpenAlex ID, with explicit budgets and truncation metadata.
 - **MCP Integration**: Compatible with MCP clients for LLM context enhancement.
 - **DeepSeek Harness (DSH) Integration**: A dsh profile bundle (clone the repo, `npx @deepseek-ai/dsh@0.2.0-rc.2 plugin --profile web add link:./dsh`) exposing every tool as `mcp__paper-search__*`, with an optional guidance skill.
@@ -119,7 +119,7 @@ This matrix reflects **verified live-integration results** from functional and e
 | SSRN | ✅ (OpenAlex metadata) | ⚠️ best-effort | ⚠️ best-effort | Public discovery verified; SSRN page/PDF identity must be verified separately |
 | OpenReview | ✅ (anonymous API v2) | ⚠️ public-only | ⚠️ public-only | Search verified; exact-note lookup returned 403 in live PDF check; PDF success is mock-tested only |
 | Unpaywall | ✅ (DOI lookup) | ❌ | ❌ | **Requires** `PAPER_SEARCH_MCP_UNPAYWALL_EMAIL` |
-| Sci-Hub (optional) | ⚠️ fallback-only | ✅ | ❌ | Optional; unstable mirrors; user responsibility |
+| Custom provider (optional) | ⚠️ fallback-only | ✅ | ❌ | Optional; unstable mirrors; user responsibility |
 | **IEEE Xplore** 🔑 | ⚠️ configured metadata | ❌ | ❌ | Deterministic tests only; no live key-authenticated validation; metadata key does not grant full text |
 | **ACM DL** | ✅ (Crossref metadata) | ⚠️ | ⚠️ | Keyless search; direct PDF/read may be blocked by browser challenges; use OA fallback |
 
@@ -261,7 +261,7 @@ paper-search fetch <doi> --interactive  # if the session expired or a CAPTCHA ap
 paper-search session                    # show saved session info; --clear deletes it
 ```
 
-MCP tools: `institutional_login` (returns at once with where to log in), `institutional_login_finish`, `download_institutional`, `institutional_session_status`, `institutional_logout`. `download_with_fallback` also tries the saved session (never prompts) after Unpaywall and before Sci-Hub when a DOI is given; set `use_institutional=false` to skip it.
+MCP tools: `institutional_login` (returns at once with where to log in), `institutional_login_finish`, `download_institutional`, `institutional_session_status`, `institutional_logout`. `download_with_fallback` also tries the saved session (never prompts) after Unpaywall and before the custom provider when a DOI is given; set `use_institutional=false` to skip it.
 
 ### Without a desktop: Xvfb + noVNC
 
@@ -307,11 +307,11 @@ PubMed Central (PMC) now refuses PDF downloads from plain HTTP clients (HTTP 403
 - `paper-search download pmc <PMCID>` and the `pmc` step of `download_with_fallback` try a direct download first, then the browser.
 - Only a PDF served from the requested article's own PMC path is accepted, so a PDF linked from the article (for example in its references) is never saved instead.
 
-## Sci-Hub Notice
+## Custom Provider Notice
 
-Sci-Hub support can remain available as an optional connector for users who explicitly choose to enable it, but it should not be treated as the default or recommended full-text path.
+Custom provider support can remain available as an optional connector for users who explicitly choose to enable it, but it should not be treated as the default or recommended full-text path.
 
-- `download_with_fallback` leaves Sci-Hub disabled by default. Pass `use_scihub=true` only when you explicitly choose to use it.
+- `download_with_fallback` leaves the custom provider disabled by default. Pass `use_custom_provider=true` only when you explicitly choose to use it.
 - Availability is unstable and mirrors change frequently.
 - Legal and policy risks vary by jurisdiction.
 - README and tool descriptions should clearly state that users are responsible for enabling and using it.
@@ -451,7 +451,7 @@ partial-result fields returned by the tool itself. `--list` shows only tools
 enabled by the current configuration, so IEEE tools still require their API
 key. The existing `search`, `download`, `read`, and `sources` commands are
 unchanged. Tool calls keep the MCP tools' source selection and timeout behavior;
-Sci-Hub fallback remains opt-in through `--use-scihub`.
+custom provider fallback remains opt-in through `--use-custom-provider`.
 
 #### Skill ZIP uploads and other Claude runtimes
 
@@ -834,7 +834,7 @@ We welcome contributions! Here's how to get started:
 - [√] PubMed Central (PMC)
 - [√] CORE
 - [√] Europe PMC
-- [√] Sci-Hub warning and enablement docs
+- [√] custom provider warning and enablement docs
 
 ### Development Tasks
 - [√] Fix Async search bugs and ensure reliable fast MCP events

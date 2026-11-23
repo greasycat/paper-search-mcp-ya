@@ -65,7 +65,7 @@ partial-result fields returned by the tool itself. `--list` shows only tools
 enabled by the current configuration, so IEEE tools still require their API
 key. The existing `search`, `download`, `read`, and `sources` commands are
 unchanged. Tool calls keep the MCP tools' source selection and timeout behavior;
-Sci-Hub fallback remains opt-in through `--use-scihub`.
+custom provider fallback remains opt-in through `--use-custom-provider`.
 
 ### Subscription papers and PubMed Central (browser; needs the `institutional` extra: `uv tool install 'paper-search-mcp[institutional]'` then `playwright install chromium`)
 ```bash

@@ -118,6 +118,8 @@ CHALLENGE_SELECTORS = {
     "perimeterx": ("#px-captcha",),
     "datadome": ("iframe[src*='captcha-delivery.com']",),
     "aws-waf": ("#captcha-container", "awswaf-captcha"),
+    # ALTCHA: proof-of-work "are you a robot?" check used by custom provider mirrors.
+    "altcha": ("altcha-widget", "script[src*='altcha']", ".altcha", "[challengeurl]"),
 }
 CHALLENGE_TITLE_HINTS = (
     "just a moment", "attention required", "verify you are human", "are you a robot",
@@ -309,12 +311,84 @@ def resolve_mode(purpose: str) -> str:
     return mode
 
 
+def _lock_path() -> Path:
+    return profile_root() / "profile.lock"
+
+
+def _read_lock_holder(handle: Any) -> Dict[str, Any]:
+    try:
+        handle.seek(0)
+        return json.loads(handle.read() or "{}")
+    except (OSError, ValueError):
+        return {}
+
+
+@asynccontextmanager
+async def _profile_lock(purpose: str, wait_seconds: float = 60.0) -> AsyncIterator[None]:
+    """Hold an exclusive, cross-process lock on the browser profile.
+
+    Chromium allows one process per profile. If a second process launches it,
+    Chromium hands the launch to the running browser as a new blank tab and
+    the second launch fails, so an open login window would sprout tabs every
+    time another process (the CLI, another MCP server instance) tried a
+    download. Taking this lock *before* launching keeps a second process away
+    from Chromium entirely. ``flock`` is released by the OS if the holder dies,
+    so the lock never goes stale.
+
+    A login window can be open for minutes, so if the holder is a login this
+    fails at once; another download is waited for up to ``wait_seconds``.
+    """
+    try:
+        import fcntl
+    except ImportError:  # pragma: no cover - non-POSIX: rely on Chromium's own lock
+        yield
+        return
+
+    _ensure_private_dir(profile_root())
+    handle = open(_lock_path(), "a+", encoding="utf-8")
+    try:
+        os.chmod(_lock_path(), 0o600)
+    except OSError:
+        pass
+    try:
+        deadline = time.monotonic() + max(0.0, wait_seconds)
+        while True:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                holder = _read_lock_holder(handle)
+                if holder.get("purpose") == "login" or time.monotonic() >= deadline:
+                    what = "a login window" if holder.get("purpose") == "login" else "another download"
+                    raise InstitutionalError(
+                        f"The browser profile is in use by {what} (process {holder.get('pid', '?')}). "
+                        + ("Finish that login first, then retry." if holder.get("purpose") == "login"
+                           else "Retry when it has finished.")
+                    )
+                await asyncio.sleep(0.5)
+
+        handle.seek(0)
+        handle.truncate()
+        handle.write(json.dumps({"pid": os.getpid(), "purpose": purpose, "since": time.time()}))
+        handle.flush()
+        try:
+            yield
+        finally:
+            handle.seek(0)
+            handle.truncate()
+            handle.flush()
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    finally:
+        handle.close()
+
+
 @asynccontextmanager
 async def _browser_context(
     mode: str = "headless",
     with_vnc: bool = False,
     on_display: Optional[Callable[[DisplayInfo], None]] = None,
     persistent: bool = True,
+    purpose: str = "download",
 ) -> AsyncIterator[Any]:
     """Open the persistent profile, restore saved cookies, save them on exit.
 
@@ -329,8 +403,9 @@ async def _browser_context(
         raise InstitutionalError(INSTALL_HINT) from exc
 
     user_data_dir = _user_data_dir()
-    _ensure_private_dir(profile_root())
-    _ensure_private_dir(user_data_dir)
+    if persistent:
+        _ensure_private_dir(profile_root())
+        _ensure_private_dir(user_data_dir)
 
     meta = _read_json(_meta_path()) or {}
     headless = mode == "headless"
@@ -358,6 +433,7 @@ async def _browser_context(
     async with AsyncExitStack() as stack:
         if persistent:
             await stack.enter_async_context(_lock)
+            await stack.enter_async_context(_profile_lock(purpose))
         info = DisplayInfo(mode=mode)
         if mode == "xvfb":
             try:
@@ -441,15 +517,26 @@ async def _remember_user_agent(context: Any) -> None:
 
 
 async def _save_state(context: Any) -> bool:
+    """Snapshot the context's cookies to ``storage_state.json``.
+
+    Only cookies are saved, on purpose. ``context.storage_state()`` would also
+    collect localStorage, and for every site that has stored data but no open
+    tab (e.g. the identity provider a login redirected through) Playwright
+    opens a hidden helper tab. In a visible login window, saving every two
+    seconds then made a tab flash open and closed every two seconds.
+    localStorage does not need the snapshot: the persistent profile keeps it
+    on disk. The snapshot exists for session cookies, which Chromium drops on exit.
+    """
     try:
-        state = await context.storage_state()
+        cookies = await context.cookies()
     except Exception as exc:
         # Context already closed (e.g. the user closed the window).
-        logger.debug("storage_state unavailable: %s", exc)
+        logger.debug("cookies unavailable: %s", exc)
         return False
-    if not state.get("cookies"):
+    if not cookies:
         # Do not overwrite a good snapshot with an empty one.
         return False
+    state = {"cookies": cookies, "origins": []}
     _write_private_json(_state_path(), state)
     _update_meta(last_saved=time.time())
     return True
@@ -574,7 +661,7 @@ async def login(
     action_seen = False  # a challenge or login form has been shown
     resolved_polls = 0
     try:
-        async with _browser_context(mode=mode, with_vnc=True, on_display=_display_ready) as context:
+        async with _browser_context(mode=mode, with_vnc=True, on_display=_display_ready, purpose="login") as context:
             page = context.pages[0] if context.pages else await context.new_page()
             try:
                 await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
@@ -909,6 +996,49 @@ async def _settle_challenge(page: Any, wait_seconds: float) -> Optional[str]:
         except Exception:
             pass
     return kind
+
+
+async def solve_altcha(page: Any, wait_seconds: float) -> bool:
+    """Solve an ALTCHA proof-of-work challenge and wait for the page to reload.
+
+    Custom provider mirrors show an "are you a robot?" page with an ``altcha-widget``
+    and an answer button. Clicking the button starts the proof-of-work, which
+    the in-page JavaScript solves by itself; on success the site reloads into
+    the real article page. Returns True when the challenge is gone.
+    """
+    if not await page.locator("altcha-widget").count():
+        return False
+
+    logger.info("ALTCHA challenge on %s; clicking the answer button", page.url)
+    try:
+        clicked = False
+        for selector in (".question .answer", "altcha-widget + button", "button"):
+            locator = page.locator(selector)
+            if await locator.count() > 0:
+                try:
+                    await locator.first.click(timeout=2_000)
+                    clicked = True
+                    break
+                except Exception:
+                    continue
+        if not clicked:
+            await page.locator("altcha-widget").evaluate("(el) => el.verify && el.verify()")
+    except Exception as exc:
+        logger.debug("Could not start ALTCHA proof-of-work: %s", exc)
+
+    deadline = time.monotonic() + wait_seconds
+    while time.monotonic() < deadline:
+        await asyncio.sleep(1)
+        try:
+            if not await page.locator("altcha-widget").count():
+                break
+        except Exception:
+            break
+    try:
+        await page.wait_for_load_state("networkidle", timeout=10_000)
+    except Exception:
+        pass
+    return not bool(await detect_challenge(page))
 
 
 class PdfCatcher:

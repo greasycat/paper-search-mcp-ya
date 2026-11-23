@@ -36,7 +36,7 @@ from .academic_platforms.openaire import OpenAiresearcher
 from .academic_platforms.openalex import OpenAlexSearcher
 from .academic_platforms.pmc import PMCSearcher
 from .academic_platforms.pubmed import PubMedSearcher
-from .academic_platforms.sci_hub import SciHubFetcher
+from .academic_platforms.custom_provider import browser_available, download_pdf_browser, download_pdf_plain
 from .academic_platforms.semantic import SemanticSearcher
 from .academic_platforms.ssrn import SSRNSearcher
 from .academic_platforms.openreview import OpenReviewSearcher
@@ -116,7 +116,7 @@ zenodo_searcher = ZenodoSearcher()
 hal_searcher = HALSearcher()
 ssrn_searcher = SSRNSearcher()
 openreview_searcher = OpenReviewSearcher()
-# scihub_searcher = SciHubSearcher()
+# custom_provider_searcher = CustomProviderSearcher()
 
 
 # Asynchronous helper to adapt synchronous searchers
@@ -1182,25 +1182,40 @@ async def download_crossref(paper_id: str, save_path: str = "./downloads") -> st
 
 
 @mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": True, "openWorldHint": True})
-async def download_scihub(
+async def download_custom_provider(
     identifier: str,
     save_path: str = "./downloads",
-    base_url: str = "https://sci-hub.se",
+    base_url: str = "",
 ) -> str:
-    """Download paper PDF via Sci-Hub (optional fallback connector).
+    """Download paper PDF via a custom provider (optional fallback connector).
+
+    Tries each mirror in ``custom_provider_list.txt`` from top to bottom. A
+    base64-encoded mirror URL is used per line; pass ``base_url`` to prepend one.
 
     Args:
         identifier: DOI, title, PMID, or paper URL.
         save_path: Directory to save the PDF.
-        base_url: Sci-Hub mirror URL.
+        base_url: Optional custom provider base URL to try first (empty = use the mirror list).
     Returns:
         Downloaded PDF path on success; error message on failure.
     """
-    fetcher = SciHubFetcher(base_url=base_url, output_dir=save_path)
-    result = await asyncio.to_thread(fetcher.download_pdf, identifier)
+    browser_error = ""
+    if browser_available():
+        try:
+            browser_result = await download_pdf_browser(identifier, save_path, base_url)
+        except Exception as exc:
+            logger.warning("Custom provider browser download raised: %s", exc)
+            browser_result = {"status": "error", "message": str(exc)}
+        if browser_result.get("status") == "ok":
+            return browser_result["path"]
+        browser_error = f"{browser_result.get('status')}: {browser_result.get('message')}"
+
+    result = await asyncio.to_thread(download_pdf_plain, identifier, save_path, base_url)
     if result:
         return result
-    return "Sci-Hub download failed. Try DOI first, then title, or change mirror URL."
+    if browser_error:
+        return f"Custom provider download failed. {browser_error}"
+    return "Custom provider download failed. Try DOI first, then title, or add a mirror."
 
 
 @mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": True, "openWorldHint": True})
@@ -1210,20 +1225,20 @@ async def download_with_fallback(
     doi: str = "",
     title: str = "",
     save_path: str = "./downloads",
-    use_scihub: bool = False,
-    scihub_base_url: str = "https://sci-hub.se",
+    use_custom_provider: bool = False,
+    custom_provider_base_url: str = "",
     use_institutional: bool = True,
 ) -> str:
-    """Try source-native download, OA repositories, Unpaywall, institutional access, then optional Sci-Hub.
+    """Try source-native download, OA repositories, Unpaywall, institutional access, then optional custom provider.
 
     Args:
         source: Source name (arxiv, biorxiv, medrxiv, iacr, semantic, crossref, pubmed, pmc, core, europepmc, citeseerx, doaj, base, zenodo, hal, ssrn).
         paper_id: Source-native paper identifier.
-        doi: Optional DOI used for repository/unpaywall/Sci-Hub fallback.
-        title: Optional title used for repository/Sci-Hub fallback when DOI is unavailable.
+        doi: Optional DOI used for repository/unpaywall/custom-provider fallback.
+        title: Optional title used for repository/custom-provider fallback when DOI is unavailable.
         save_path: Directory to save downloaded files.
-        use_scihub: Whether to fallback to Sci-Hub after OA attempts fail. Disabled by default.
-        scihub_base_url: Sci-Hub mirror URL for fallback.
+        use_custom_provider: Whether to fallback to the custom provider after OA attempts fail. Disabled by default.
+        custom_provider_base_url: Optional custom provider base URL to try first (empty = use the mirror list).
         use_institutional: Try the saved institutional browser session (needs a DOI and a prior
             institutional_login). Runs headless and never prompts for login.
     Returns:
@@ -1310,35 +1325,44 @@ async def download_with_fallback(
         else:
             attempt_errors.append("institutional: no saved session (run institutional_login)")
 
-    if not use_scihub:
+    if not use_custom_provider:
         return "Download failed after OA fallback chain. Details: " + " | ".join(attempt_errors)
 
     fallback_identifier = (doi or "").strip() or (title or "").strip() or paper_id
-    fetcher = SciHubFetcher(base_url=scihub_base_url, output_dir=save_path)
-    fallback_result = await asyncio.to_thread(fetcher.download_pdf, fallback_identifier)
-    if fallback_result and os.path.isfile(fallback_result):
+    fallback_path: Optional[str] = None
+    if browser_available():
+        try:
+            browser_result = await download_pdf_browser(fallback_identifier, save_path, custom_provider_base_url)
+        except Exception as exc:
+            logger.warning("Custom provider fallback browser download raised: %s", exc)
+            browser_result = {"status": "error", "message": str(exc)}
+        if browser_result.get("status") == "ok":
+            fallback_path = browser_result["path"]
+    if not fallback_path:
+        fallback_path = await asyncio.to_thread(download_pdf_plain, fallback_identifier, save_path, custom_provider_base_url)
+    if fallback_path and os.path.isfile(fallback_path):
         verified = await asyncio.to_thread(
             _pdf_matches_expected,
-            fallback_result,
+            fallback_path,
             title,
             doi,
         )
         if verified:
-            return fallback_result
+            return fallback_path
 
         attempt_errors.append(
-            "scihub: downloaded PDF content did not match the requested paper"
+            "custom_provider: downloaded PDF content did not match the requested paper"
         )
         try:
-            os.remove(fallback_result)
+            os.remove(fallback_path)
         except OSError as exc:
             logger.warning(
-                "Could not remove unverified Sci-Hub download %s: %s",
-                fallback_result,
+                "Could not remove unverified custom provider download %s: %s",
+                fallback_path,
                 exc,
             )
 
-    return "Download failed after OA fallback chain and Sci-Hub fallback. Details: " + " | ".join(attempt_errors)
+    return "Download failed after OA fallback chain and custom provider fallback. Details: " + " | ".join(attempt_errors)
 
 
 @mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True})

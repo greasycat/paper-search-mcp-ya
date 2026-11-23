@@ -27,7 +27,7 @@ def _empty_searcher():
 
 
 class TestDownloadWithFallback(unittest.TestCase):
-    def test_scihub_is_disabled_by_default(self):
+    def test_custom_provider_is_disabled_by_default(self):
         with (
             patch.object(
                 server.arxiv_searcher,
@@ -44,8 +44,8 @@ class TestDownloadWithFallback(unittest.TestCase):
                 return_value=None,
             ),
             patch(
-                "paper_search_mcp.server.SciHubFetcher.download_pdf",
-                side_effect=AssertionError("Sci-Hub should not be called"),
+                "paper_search_mcp.server.download_pdf_plain",
+                side_effect=AssertionError("custom provider should not be called"),
             ),
         ):
             result = asyncio.run(
@@ -59,7 +59,7 @@ class TestDownloadWithFallback(unittest.TestCase):
 
         self.assertIn("OA fallback chain", result)
 
-    def test_repository_fallback_before_scihub(self):
+    def test_repository_fallback_before_custom_provider(self):
         with (
             patch.object(
                 server.arxiv_searcher,
@@ -71,8 +71,8 @@ class TestDownloadWithFallback(unittest.TestCase):
                 new=AsyncMock(return_value=("/tmp/repo.pdf", "")),
             ),
             patch(
-                "paper_search_mcp.server.SciHubFetcher.download_pdf",
-                side_effect=AssertionError("Sci-Hub should not be called"),
+                "paper_search_mcp.server.download_pdf_plain",
+                side_effect=AssertionError("custom provider should not be called"),
             ),
         ):
             result = asyncio.run(
@@ -81,7 +81,7 @@ class TestDownloadWithFallback(unittest.TestCase):
                     paper_id="1234.5678",
                     doi="10.1000/test",
                     title="test",
-                    use_scihub=True,
+                    use_custom_provider=True,
                 )
             )
         self.assertEqual(result, "/tmp/repo.pdf")
@@ -113,7 +113,7 @@ class TestDownloadWithFallback(unittest.TestCase):
                     paper_id="1234.5678",
                     doi="10.1000/test",
                     title="test title",
-                    use_scihub=True,
+                    use_custom_provider=True,
                 )
             )
 
@@ -121,7 +121,7 @@ class TestDownloadWithFallback(unittest.TestCase):
         self.assertEqual(download.await_args.kwargs["expected_title"], "test title")
         self.assertEqual(download.await_args.kwargs["expected_doi"], "10.1000/test")
 
-    def test_no_scihub_returns_oa_chain_error(self):
+    def test_no_custom_provider_returns_oa_chain_error(self):
         with (
             patch.object(
                 server.arxiv_searcher,
@@ -148,7 +148,7 @@ class TestDownloadWithFallback(unittest.TestCase):
                     paper_id="1234.5678",
                     doi="10.1000/test",
                     title="test",
-                    use_scihub=False,
+                    use_custom_provider=False,
                 )
             )
         self.assertIn("OA fallback chain", result)
@@ -166,10 +166,10 @@ class TestDownloadWithFallback(unittest.TestCase):
             patch("paper_search_mcp.server.os.remove"),
         )
 
-    def test_institutional_used_before_scihub(self):
+    def test_institutional_used_before_custom_provider(self):
         patches = self._institutional_chain(matches=True)
         with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], patches[7], \
-             patch("paper_search_mcp.server.SciHubFetcher.download_pdf", side_effect=AssertionError("Sci-Hub should not be called")):
+             patch("paper_search_mcp.server.download_pdf_plain", side_effect=AssertionError("custom provider should not be called")):
             result = asyncio.run(
                 server.download_with_fallback(
                     source="arxiv", paper_id="1234.5678", doi="10.1000/test", title="test",
@@ -182,7 +182,7 @@ class TestDownloadWithFallback(unittest.TestCase):
         with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], patches[7] as remove:
             result = asyncio.run(
                 server.download_with_fallback(
-                    source="arxiv", paper_id="1234.5678", doi="10.1000/test", title="test", use_scihub=False,
+                    source="arxiv", paper_id="1234.5678", doi="10.1000/test", title="test", use_custom_provider=False,
                 )
             )
         self.assertIn("institutional: downloaded PDF content did not match", result)
@@ -226,7 +226,7 @@ class TestDownloadWithFallback(unittest.TestCase):
             "Myodural bridge and chronic headache",
         )
 
-    def test_scihub_fallback_rejects_and_removes_mismatched_pdf(self):
+    def test_custom_provider_fallback_rejects_and_removes_mismatched_pdf(self):
         with tempfile.TemporaryDirectory() as save_path:
             downloaded_path = os.path.join(save_path, "wrong.pdf")
             with open(downloaded_path, "wb") as downloaded:
@@ -248,7 +248,11 @@ class TestDownloadWithFallback(unittest.TestCase):
                     return_value=None,
                 ),
                 patch(
-                    "paper_search_mcp.server.SciHubFetcher.download_pdf",
+                    "paper_search_mcp.server.browser_available",
+                    return_value=False,
+                ),
+                patch(
+                    "paper_search_mcp.server.download_pdf_plain",
                     return_value=downloaded_path,
                 ),
                 patch.object(
@@ -264,7 +268,7 @@ class TestDownloadWithFallback(unittest.TestCase):
                         doi="10.1000/test",
                         title="Expected paper title",
                         save_path=save_path,
-                        use_scihub=True,
+                        use_custom_provider=True,
                     )
                 )
 
@@ -276,7 +280,7 @@ class TestDownloadWithFallback(unittest.TestCase):
                 "10.1000/test",
             )
 
-    def test_scihub_fallback_returns_verified_pdf(self):
+    def test_custom_provider_fallback_returns_verified_pdf(self):
         with tempfile.TemporaryDirectory() as save_path:
             downloaded_path = os.path.join(save_path, "right.pdf")
             with open(downloaded_path, "wb") as downloaded:
@@ -298,7 +302,11 @@ class TestDownloadWithFallback(unittest.TestCase):
                     return_value=None,
                 ),
                 patch(
-                    "paper_search_mcp.server.SciHubFetcher.download_pdf",
+                    "paper_search_mcp.server.browser_available",
+                    return_value=False,
+                ),
+                patch(
+                    "paper_search_mcp.server.download_pdf_plain",
                     return_value=downloaded_path,
                 ),
                 patch.object(
@@ -314,7 +322,56 @@ class TestDownloadWithFallback(unittest.TestCase):
                         doi="10.1000/test",
                         title="Expected paper title",
                         save_path=save_path,
-                        use_scihub=True,
+                        use_custom_provider=True,
+                    )
+                )
+
+            self.assertEqual(result, downloaded_path)
+            self.assertTrue(os.path.exists(downloaded_path))
+
+    def test_custom_provider_browser_path_is_used_when_available(self):
+        with tempfile.TemporaryDirectory() as save_path:
+            downloaded_path = os.path.join(save_path, "right.pdf")
+            with open(downloaded_path, "wb") as downloaded:
+                downloaded.write(b"%PDF-1.7\nright paper")
+
+            with (
+                patch.object(
+                    server.arxiv_searcher,
+                    "download_pdf",
+                    side_effect=Exception("primary failed"),
+                ),
+                patch(
+                    "paper_search_mcp.server._try_repository_fallback",
+                    new=AsyncMock(return_value=(None, "repo failed")),
+                ),
+                patch.object(
+                    server.unpaywall_resolver,
+                    "resolve_best_pdf_url",
+                    return_value=None,
+                ),
+                patch(
+                    "paper_search_mcp.server.browser_available",
+                    return_value=True,
+                ),
+                patch(
+                    "paper_search_mcp.server.download_pdf_browser",
+                    new=AsyncMock(return_value={"status": "ok", "path": downloaded_path, "url": "https://mirror.example/x.pdf", "message": "ok"}),
+                ),
+                patch.object(
+                    server,
+                    "_pdf_matches_expected",
+                    return_value=True,
+                ),
+            ):
+                result = asyncio.run(
+                    server.download_with_fallback(
+                        source="arxiv",
+                        paper_id="1234.5678",
+                        doi="10.1000/test",
+                        title="Expected paper title",
+                        save_path=save_path,
+                        use_custom_provider=True,
                     )
                 )
 

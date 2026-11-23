@@ -79,12 +79,12 @@ def test_boolean_true_default_can_be_kept_enabled_or_disabled(options, monkeypat
     search.assert_called_once_with("cryptography", 10, options != ["--no-fetch-details"])
 
 
-@pytest.mark.parametrize("flag,expected", [(None, False), ("--use-scihub", True), ("--no-use-scihub", False)])
+@pytest.mark.parametrize("flag,expected", [(None, False), ("--use-custom-provider", True), ("--no-use-custom-provider", False)])
 def test_boolean_false_default_does_not_enable_restricted_fallback(flag, expected):
     tools = asyncio.run(server.mcp.list_tools())
     parser = tool_cli.build_tool_parser(tools)
     args = parser.parse_args(["download_with_fallback", "arxiv", "id", *([flag] if flag else [])])
-    assert getattr(args, "use_scihub", False) is expected
+    assert getattr(args, "use_custom_provider", False) is expected
 
 
 def test_source_specific_options_and_mcp_validation_path(monkeypatch, capsys):

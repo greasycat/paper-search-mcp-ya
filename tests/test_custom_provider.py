@@ -1,33 +1,39 @@
-# tests/test_sci_hub.py
+# tests/test_custom_provider.py
 import unittest
 import tempfile
 import shutil
 import os
 import requests
-from paper_search_mcp.academic_platforms.sci_hub import SciHubFetcher
+from paper_search_mcp.academic_platforms.custom_provider import (
+    CustomProviderFetcher,
+    load_custom_provider_list,
+    ordered_mirrors,
+)
 
 
-def check_sci_hub_accessible():
-    """Check if Sci-Hub is accessible"""
+def check_custom_provider_accessible():
+    """Check if the custom provider is accessible"""
     try:
-        # Test with a simple request to see if sci-hub responds
-        response = requests.get("https://sci-hub.se", timeout=10)
+        mirrors = load_custom_provider_list()
+        if not mirrors:
+            return False
+        response = requests.get(mirrors[0], timeout=10)
         return response.status_code == 200
     except:
         return False
 
 
-class TestSciHubFetcher(unittest.TestCase):
+class TestCustomProviderFetcher(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.sci_hub_accessible = check_sci_hub_accessible()
-        if not cls.sci_hub_accessible:
-            print("\nWarning: Sci-Hub is not accessible, some tests will be skipped")
+        cls.custom_provider_accessible = check_custom_provider_accessible()
+        if not cls.custom_provider_accessible:
+            print("\nWarning: custom provider is not accessible, some tests will be skipped")
 
     def setUp(self):
         # Create temporary directory for downloads
-        self.test_dir = tempfile.mkdtemp(prefix="sci_hub_test_")
-        self.fetcher = SciHubFetcher(output_dir=self.test_dir)
+        self.test_dir = tempfile.mkdtemp(prefix="custom_provider_test_")
+        self.fetcher = CustomProviderFetcher(output_dir=self.test_dir)
 
     def tearDown(self):
         # Clean up temporary directory
@@ -35,15 +41,15 @@ class TestSciHubFetcher(unittest.TestCase):
             shutil.rmtree(self.test_dir)
 
     def test_init(self):
-        """Test initialization of SciHubFetcher"""
-        self.assertEqual(self.fetcher.base_url, "https://sci-hub.se")
+        """Test initialization of CustomProviderFetcher"""
+        self.assertEqual(self.fetcher.base_url, load_custom_provider_list()[0])
         self.assertTrue(os.path.exists(self.test_dir))
         self.assertIsNotNone(self.fetcher.session)
 
     def test_init_custom_url(self):
         """Test initialization with custom URL"""
-        custom_fetcher = SciHubFetcher(base_url="https://sci-hub.ru/", output_dir=self.test_dir)
-        self.assertEqual(custom_fetcher.base_url, "https://sci-hub.ru")
+        custom_fetcher = CustomProviderFetcher(base_url="https://example-mirror.example/", output_dir=self.test_dir)
+        self.assertEqual(custom_fetcher.base_url, "https://example-mirror.example")
 
     def test_download_pdf_empty_query(self):
         """Test download with empty query"""
@@ -53,7 +59,7 @@ class TestSciHubFetcher(unittest.TestCase):
         result = self.fetcher.download_pdf("   ")
         self.assertIsNone(result)
 
-    @unittest.skipUnless(check_sci_hub_accessible(), "Sci-Hub not accessible")
+    @unittest.skipUnless(check_custom_provider_accessible(), "custom provider not accessible")
     def test_download_pdf_known_doi(self):
         """Test download with well-known DOIs"""
         # List of valid DOIs for testing (mix of older and newer papers)
@@ -88,10 +94,10 @@ class TestSciHubFetcher(unittest.TestCase):
         
         if success_count == 0:
             # All downloads failed - likely due to blocking
-            print("All downloads failed - this may be expected due to Sci-Hub blocking or CAPTCHA")
-            self.skipTest("All Sci-Hub downloads failed (possibly blocked or CAPTCHA)")
+            print("All downloads failed - this may be expected due to custom provider blocking or CAPTCHA")
+            self.skipTest("All custom provider downloads failed (possibly blocked or CAPTCHA)")
 
-    @unittest.skipUnless(check_sci_hub_accessible(), "Sci-Hub not accessible")
+    @unittest.skipUnless(check_custom_provider_accessible(), "custom provider not accessible")
     def test_download_pdf_invalid_doi(self):
         """Test download with invalid DOI"""
         invalid_doi = "10.1234/invalid.doi.123456789"
@@ -128,7 +134,7 @@ class TestSciHubFetcher(unittest.TestCase):
         result = self.fetcher._get_direct_url(pdf_url)
         self.assertEqual(result, pdf_url)
 
-    @unittest.skipUnless(check_sci_hub_accessible(), "Sci-Hub not accessible")
+    @unittest.skipUnless(check_custom_provider_accessible(), "custom provider not accessible")
     def test_get_direct_url_doi(self):
         """Test _get_direct_url with DOI"""
         # Use well-known DOIs
@@ -151,7 +157,7 @@ class TestSciHubFetcher(unittest.TestCase):
             else:
                 print(f"No direct URL found for {doi} (may be blocked)")
         
-        # Note: This test may not assert success due to Sci-Hub blocking
+        # Note: This test may not assert success due to custom provider blocking
 
     def test_session_headers(self):
         """Test that session has proper headers"""
@@ -162,20 +168,47 @@ class TestSciHubFetcher(unittest.TestCase):
     def test_output_directory_creation(self):
         """Test that output directory is created"""
         new_dir = os.path.join(self.test_dir, "subdir", "nested")
-        fetcher = SciHubFetcher(output_dir=new_dir)
+        fetcher = CustomProviderFetcher(output_dir=new_dir)
         self.assertTrue(os.path.exists(new_dir))
 
-    @unittest.skipUnless(check_sci_hub_accessible(), "Sci-Hub not accessible")
+    @unittest.skipUnless(check_custom_provider_accessible(), "custom provider not accessible")
     def test_error_handling(self):
         """Test error handling for various scenarios"""
         # Test with clearly invalid/malformed identifier
         result = self.fetcher.download_pdf("this-is-definitely-not-a-valid-doi-or-identifier-12345")
-        # Note: Sci-Hub might still return something, so we just check it doesn't crash
+        # Note: the custom provider might still return something, so we just check it doesn't crash
         self.assertIsInstance(result, (str, type(None)))
         
         # Test with empty string
         result = self.fetcher.download_pdf("")
         self.assertIsNone(result)
+
+
+class TestCustomProviderList(unittest.TestCase):
+    def test_mirror_list_decodes_to_https_urls(self):
+        mirrors = load_custom_provider_list()
+        self.assertTrue(mirrors)
+        for mirror in mirrors:
+            self.assertTrue(mirror.startswith(("http://", "https://")), mirror)
+
+    def test_ordered_mirrors_prepends_override_and_dedupes(self):
+        override = "https://example.com"
+        mirrors = ordered_mirrors(override)
+        self.assertEqual(mirrors[0], override)
+        self.assertEqual(len(mirrors), len(set(mirrors)))
+        # The bundled list still follows the override.
+        self.assertTrue(any(m != override for m in mirrors))
+
+    def test_ordered_mirrors_is_empty_when_list_is_missing(self):
+        import paper_search_mcp.academic_platforms.custom_provider as cp
+
+        original = cp.load_custom_provider_list
+        cp.load_custom_provider_list = lambda: []
+        try:
+            mirrors = ordered_mirrors()
+        finally:
+            cp.load_custom_provider_list = original
+        self.assertEqual(mirrors, [])
 
 
 if __name__ == '__main__':

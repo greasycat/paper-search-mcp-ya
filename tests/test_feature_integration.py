@@ -113,8 +113,8 @@ def test_default_sources_and_institutional_credentials_remain_independent(monkey
     monkeypatch.setenv("PAPER_SEARCH_MCP_WOS_API_KEY", "fixture")
     monkeypatch.setenv("PAPER_SEARCH_MCP_SCOPUS_API_KEY", "fixture")
     for preset in ("all", "fast", "fastest"):
-        assert {"wos", "scopus", "scihub"}.isdisjoint(cli._parse_sources(preset))
-    assert {"wos", "scopus", "scihub"}.isdisjoint(server._parse_sources("all"))
+        assert {"wos", "scopus", "custom_provider"}.isdisjoint(cli._parse_sources(preset))
+    assert {"wos", "scopus", "custom_provider"}.isdisjoint(server._parse_sources("all"))
     assert "openreview" in cli._parse_sources("all")
     assert "openreview" in server._parse_sources("all")
     assert cli._parse_sources("scopus,wos") == ["scopus", "wos"]
@@ -242,7 +242,7 @@ def test_pr_and_release_workflows_cover_every_added_deterministic_suite():
         selected = re.findall(r"^          (tests/\S+)", text, re.MULTILINE)
         assert len(selected) == len(set(selected))
         assert expected <= {Path(item.split("::", 1)[0]).name for item in selected}
-        assert "tests/test_sci_hub.py" not in selected
+        assert "tests/test_custom_provider.py" not in selected
         assert "tests/test_semantic.py" not in selected
         selections.append(selected)
     assert selections[0] == selections[1]

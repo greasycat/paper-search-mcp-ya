@@ -84,7 +84,7 @@ def test_blank_prefixed_key_overrides_legacy_key(monkeypatch):
 def test_presets_never_add_optional_paid_or_restricted_sources(preset, monkeypatch):
     monkeypatch.setenv("PAPER_SEARCH_MCP_IEEE_API_KEY", "existing-key")
     assert "ieee" in cli._available_sources()
-    assert {"ieee", "scihub", "sci_hub"}.isdisjoint(cli._parse_sources(preset))
+    assert {"ieee", "custom_provider"}.isdisjoint(cli._parse_sources(preset))
     assert cli.SEARCHERS == {}
 
 

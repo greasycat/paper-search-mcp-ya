@@ -11,7 +11,7 @@ complete list of repository contributors.
 | [#50](https://github.com/openags/paper-search-mcp/pull/50) | `@Copilot` (bot) | OAuth compatibility documentation used in the consolidated documentation update. |
 | [#54](https://github.com/openags/paper-search-mcp/pull/54) | `@Copilot` (bot) | Google Scholar consent-interstitial detection and retry behavior. |
 | [#62](https://github.com/openags/paper-search-mcp/pull/62) | `@dli1986` (PR) and `@DuoLi723` (commit) | Diagnosis and handling of non-datetime publication dates from Zenodo and HAL. |
-| [#84](https://github.com/openags/paper-search-mcp/pull/84) | `@berntson` | Resolving relative Sci-Hub PDF paths against the redirected response host. |
+| [#84](https://github.com/openags/paper-search-mcp/pull/84) | `@berntson` | Resolving relative custom provider PDF paths against the redirected response host. |
 | [#104](https://github.com/openags/paper-search-mcp/pull/104) | `@mayuriphad` | Tolerant `Paper.to_dict()` date serialization. |
 | [#105](https://github.com/openags/paper-search-mcp/pull/105) | `@Aleteria031` | Reporting invalid sources in mixed unified searches. |
 | [#110](https://github.com/openags/paper-search-mcp/pull/110) | `@theomgdev` | Preserving Zenodo and HAL author names as lists. |
