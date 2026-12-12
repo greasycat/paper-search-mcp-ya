@@ -41,6 +41,7 @@ dependencies = [
     "httpx[socks]>=0.28.1",
     "joserfc>=1.6,<2",
     "pydantic>=2.12,<3",
+    "cryptography>=42",
 ]
 
 [project.optional-dependencies]

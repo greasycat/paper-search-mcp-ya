@@ -1084,6 +1084,7 @@ version = "0.1.4"
 source = { editable = "." }
 dependencies = [
     { name = "beautifulsoup4" },
+    { name = "cryptography" },
     { name = "fastmcp" },
     { name = "feedparser" },
     { name = "httpx", extra = ["socks"] },
@@ -1107,6 +1108,7 @@ institutional = [
 [package.metadata]
 requires-dist = [
     { name = "beautifulsoup4", specifier = ">=4.12.0" },
+    { name = "cryptography", specifier = ">=42" },
     { name = "fastmcp", specifier = ">=3.4.2,<4" },
     { name = "feedparser" },
     { name = "httpx", extras = ["socks"], specifier = ">=0.28.1" },

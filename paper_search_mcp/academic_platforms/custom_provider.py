@@ -2,7 +2,6 @@
 
 Simple wrapper for downloading PDFs via a custom provider.
 """
-import base64
 import hashlib
 import logging
 import os
@@ -15,6 +14,8 @@ import requests
 from bs4 import BeautifulSoup
 
 from ..config import get_env
+
+logger = logging.getLogger(__name__)
 
 
 class CustomProviderFetcher:
@@ -175,14 +176,61 @@ def browser_available() -> bool:
     return True
 
 
-def load_custom_provider_list() -> List[str]:
-    """Return the decoded mirror list from ``custom_provider_list.txt``.
+def _password() -> Optional[str]:
+    """Return the custom provider password, or None if unavailable.
 
-    Each line holds one base64-encoded URL, tried top to bottom. A configured
-    ``PAPER_SEARCH_MCP_CUSTOM_PROVIDER_LIST`` path is used first; otherwise the
-    file is looked up next to this module, in the package root, in the repo
-    root, and in the current working directory.
+    Read from ``PAPER_SEARCH_MCP_CUSTOM_PROVIDER_PASSWORD`` (also loaded from
+    ``~/.config/paper-search-mcp/.env``) or from a password file given by
+    ``PAPER_SEARCH_MCP_CUSTOM_PROVIDER_PASSWORD_FILE`` (default:
+    ``~/.config/paper-search-mcp/custom_provider.password``). Kept outside the
+    repository so the mirror list stays unreadable without it.
     """
+    password = get_env("CUSTOM_PROVIDER_PASSWORD", "").strip()
+    password_file = get_env("CUSTOM_PROVIDER_PASSWORD_FILE", "").strip()
+    if not password and not password_file:
+        default_file = Path.home() / ".config" / "paper-search-mcp" / "custom_provider.password"
+        if default_file.is_file():
+            password_file = str(default_file)
+    if not password and password_file:
+        try:
+            password = Path(password_file).read_text(encoding="utf-8").strip()
+        except OSError:
+            password = ""
+    return password or None
+
+
+def _derive_fernet(password: str, salt: bytes) -> Optional[Any]:
+    """Derive a Fernet cipher from ``password`` and ``salt`` via PBKDF2."""
+    import base64 as b64
+
+    try:
+        from cryptography.fernet import Fernet
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+    except ImportError:
+        logger.warning("cryptography is not installed; cannot decrypt the custom provider list")
+        return None
+    try:
+        kdf = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=salt, iterations=480_000)
+        key = b64.urlsafe_b64encode(kdf.derive(password.encode("utf-8")))
+        return Fernet(key)
+    except Exception as exc:
+        logger.warning("Could not derive custom provider key: %s", exc)
+        return None
+
+
+def load_custom_provider_list() -> List[str]:
+    """Decrypt and return the mirror list from ``custom_provider_list.txt``.
+
+    The file starts with a ``salt=<base64>`` line followed by one
+    Fernet-encrypted URL per line; the Fernet key is derived from the configured
+    password and that salt. A configured ``PAPER_SEARCH_MCP_CUSTOM_PROVIDER_LIST``
+    path is used first; otherwise the file is looked up next to this module, in
+    the package root, in the repo root, and in the current working directory.
+    Without the password the list cannot be read and an empty list is returned.
+    """
+    import base64 as b64
+
     candidate_paths: List[Path] = []
     configured = get_env("CUSTOM_PROVIDER_LIST", "").strip()
     if configured:
@@ -201,15 +249,37 @@ def load_custom_provider_list() -> List[str]:
             lines = path.read_text(encoding="utf-8").splitlines()
         except OSError:
             continue
+
+        salt: Optional[bytes] = None
+        for line in lines:
+            stripped = line.strip()
+            if stripped.startswith("salt="):
+                try:
+                    salt = b64.b64decode(stripped[5:])
+                except Exception:
+                    salt = None
+                break
+        if salt is None:
+            continue
+
+        password = _password()
+        if not password:
+            logger.warning("No custom provider password configured; the mirror list cannot be decrypted")
+            return []
+
+        cipher = _derive_fernet(password, salt)
+        if cipher is None:
+            return []
+
         mirrors: List[str] = []
         for line in lines:
-            raw = line.strip()
-            if not raw or raw.startswith("#"):
+            token = line.strip()
+            if not token or token.startswith("#") or token.startswith("salt="):
                 continue
             try:
-                decoded = base64.b64decode(raw, validate=False).decode("utf-8").strip()
-            except (ValueError, UnicodeDecodeError):
-                decoded = raw
+                decoded = cipher.decrypt(token.encode("utf-8")).decode("utf-8").strip()
+            except Exception:
+                continue
             if decoded.startswith(("http://", "https://")):
                 mirrors.append(decoded)
         if mirrors:
@@ -257,13 +327,17 @@ def _safe_identifier_filename(identifier: str) -> str:
     return institutional._safe_filename(hint)
 
 
-async def _open(page: Any, url: str, timeout_ms: int, idle_ms: int = 15_000) -> None:
-    """Navigate to ``url`` and wait for the page to settle."""
+async def _open(page: Any, url: str, timeout_ms: int, idle_ms: int = 15_000, label: Optional[str] = None) -> None:
+    """Navigate to ``url`` and wait for the page to settle.
+
+    ``label`` replaces ``url`` in log output (used to avoid logging secret
+    mirror URLs).
+    """
     try:
         await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
     except Exception as exc:
         # A direct PDF navigation in headed mode ends as a download.
-        logger.debug("Navigation to %s ended with: %s", url, exc)
+        logger.debug("Navigation to %s ended with: %s", label or url, exc)
     try:
         await page.wait_for_load_state("networkidle", timeout=idle_ms)
     except Exception:
@@ -276,6 +350,7 @@ async def _capture(
     identifier: str,
     timeout_ms: int,
     challenge_wait: float,
+    label: Optional[str] = None,
 ):
     """Open the provider's search page in a real browser and obtain the PDF."""
     from .. import institutional
@@ -289,15 +364,15 @@ async def _capture(
         return found[0] if found else None
 
     try:
-        await _open(page, search_url, timeout_ms)
+        await _open(page, search_url, timeout_ms, label=label)
 
         # Auto-clearing bot checks first (Cloudflare "Just a moment", ...).
-        challenge = await institutional._settle_challenge(page, challenge_wait)
+        challenge = await institutional._settle_challenge(page, challenge_wait, label=label)
 
         # ALTCHA proof-of-work: click "No" and let the page solve itself.
         if await page.locator("altcha-widget").count() > 0:
-            await institutional.solve_altcha(page, challenge_wait)
-            challenge = await institutional._settle_challenge(page, challenge_wait)
+            await institutional.solve_altcha(page, challenge_wait, label=label)
+            challenge = await institutional._settle_challenge(page, challenge_wait, label=label)
 
         try:
             body = (await page.inner_text("body")).lower()
@@ -353,6 +428,15 @@ async def download_pdf_browser(
         return {"status": "error", "message": "No identifier provided."}
 
     mirrors = ordered_mirrors(base_url)
+    if not mirrors:
+        return {
+            "status": "error",
+            "message": (
+                "No custom provider mirrors configured. Provide a decrypted "
+                "custom_provider_list.txt and set PAPER_SEARCH_MCP_CUSTOM_PROVIDER_PASSWORD "
+                "(or a password file)."
+            ),
+        }
     mode = institutional.resolve_mode("download")
     timeout_ms = max(10, int(timeout_seconds)) * 1000
     try:
@@ -364,8 +448,8 @@ async def download_pdf_browser(
     last_result = None
     try:
         async with institutional._browser_context(mode=mode, persistent=False) as context:
-            for mirror in mirrors:
-                result = await _capture(context, mirror, identifier, timeout_ms, challenge_wait)
+            for index, mirror in enumerate(mirrors, start=1):
+                result = await _capture(context, mirror, identifier, timeout_ms, challenge_wait, label=f"mirror[{index}]")
                 last_result = result
                 if result.pdf:
                     os.makedirs(save_path, exist_ok=True)
@@ -375,21 +459,20 @@ async def download_pdf_browser(
                     return {
                         "status": "ok",
                         "path": output_path,
-                        "url": result.url,
-                        "message": f"Downloaded from {result.url}",
+                        "message": "Downloaded the PDF from the custom provider.",
                     }
-                attempts.append(f"{mirror}: {result.status}")
+                attempts.append(result.status)
     except institutional.InstitutionalError as exc:
         return {"status": "error", "message": str(exc)}
 
+    tried = len(attempts)
     if last_result is not None and last_result.status == "captcha_required":
         return {
             "status": "captcha_required",
-            "url": last_result.url,
             "challenge": last_result.challenge,
             "message": (
-                f"The provider showed a bot check ({last_result.challenge}) at "
-                f"{last_result.url} that did not clear by itself. Tried: " + " | ".join(attempts)
+                "A custom provider mirror showed a bot check that did not clear "
+                f"by itself ({tried} mirror(s) tried)."
             ),
         }
 
@@ -401,6 +484,5 @@ async def download_pdf_browser(
     )
     return {
         "status": "not_found",
-        "url": last_result.url if last_result else "",
-        "message": "No PDF found on any custom provider mirror. Tried: " + " | ".join(attempts) + hint,
+        "message": f"No PDF found on any of the {tried} custom provider mirror(s) tried.{hint}",
     }

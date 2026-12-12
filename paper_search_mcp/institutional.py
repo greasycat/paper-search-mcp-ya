@@ -977,15 +977,17 @@ async def detect_challenge(page: Any) -> Optional[str]:
     return None
 
 
-async def _settle_challenge(page: Any, wait_seconds: float) -> Optional[str]:
+async def _settle_challenge(page: Any, wait_seconds: float, label: Optional[str] = None) -> Optional[str]:
     """Wait for a bot check that clears by itself (e.g. Cloudflare's "Just a moment...").
 
-    Returns the challenge kind if it is still there after ``wait_seconds``.
+    ``label`` replaces ``page.url`` in log output (used to avoid logging secret
+    mirror URLs). Returns the challenge kind if it is still there after
+    ``wait_seconds``.
     """
     kind = await detect_challenge(page)
     if not kind:
         return None
-    logger.info("Bot check (%s) on %s; waiting up to %ss for it to clear", kind, page.url, wait_seconds)
+    logger.info("Bot check (%s) on %s; waiting up to %ss for it to clear", kind, label or page.url, wait_seconds)
     deadline = time.monotonic() + wait_seconds
     while kind and time.monotonic() < deadline:
         await asyncio.sleep(1)
@@ -998,18 +1000,19 @@ async def _settle_challenge(page: Any, wait_seconds: float) -> Optional[str]:
     return kind
 
 
-async def solve_altcha(page: Any, wait_seconds: float) -> bool:
+async def solve_altcha(page: Any, wait_seconds: float, label: Optional[str] = None) -> bool:
     """Solve an ALTCHA proof-of-work challenge and wait for the page to reload.
 
     Custom provider mirrors show an "are you a robot?" page with an ``altcha-widget``
     and an answer button. Clicking the button starts the proof-of-work, which
     the in-page JavaScript solves by itself; on success the site reloads into
-    the real article page. Returns True when the challenge is gone.
+    the real article page. ``label`` replaces ``page.url`` in log output.
+    Returns True when the challenge is gone.
     """
     if not await page.locator("altcha-widget").count():
         return False
 
-    logger.info("ALTCHA challenge on %s; clicking the answer button", page.url)
+    logger.info("ALTCHA challenge on %s; clicking the answer button", label or page.url)
     try:
         clicked = False
         for selector in (".question .answer", "altcha-widget + button", "button"):

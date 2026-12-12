@@ -51,6 +51,7 @@ mcp = FastMCP("paper_search_server")
 logger = logging.getLogger(__name__)
 GOOGLE_SCHOLAR_TOOL_TIMEOUT_SECONDS = 20.0
 SEARCH_PAPERS_SOURCE_TIMEOUT_SECONDS = 45.0
+REPOSITORY_SEARCH_TIMEOUT_SECONDS = 15.0
 SEARCH_EXECUTOR_MAX_WORKERS = 32
 
 
@@ -298,6 +299,90 @@ async def _download_from_url(
     filename_hint: str = "paper",
     expected_title: str = "",
     expected_doi: str = "",
+    browser_fallback: bool = False,
+) -> Optional[str]:
+    """Download and, when identity hints are present, verify a fallback PDF.
+
+    With ``browser_fallback=True``, a plain HTTP failure (403, bot-check page or
+    a non-PDF body) is retried once through the real browser, which can settle
+    JavaScript challenges that block ``httpx`` (e.g. Cloudflare-protected
+    institutional repositories).
+    """
+    result = await _download_from_url_plain(
+        pdf_url, save_path, filename_hint, expected_title, expected_doi,
+    )
+    if result or not browser_fallback:
+        return result
+    return await _download_from_url_browser(
+        pdf_url, save_path, filename_hint, expected_title, expected_doi,
+    )
+
+
+async def _download_from_url_browser(
+    pdf_url: str,
+    save_path: str,
+    filename_hint: str = "paper",
+    expected_title: str = "",
+    expected_doi: str = "",
+) -> Optional[str]:
+    """Fetch a PDF through the browser; return the saved path or None."""
+    if not browser_available():
+        return None
+    try:
+        challenge_wait = float(get_env("INSTITUTIONAL_CHALLENGE_WAIT", "20") or 20)
+    except ValueError:
+        challenge_wait = 20.0
+
+    try:
+        mode = institutional.resolve_mode("download")
+        async with institutional._browser_context(mode=mode, persistent=False) as context:
+            captured = await institutional._capture_pdf(
+                context, pdf_url, 90_000, challenge_wait,
+            )
+    except Exception as exc:
+        logger.warning("Browser fallback failed for %s: %s", pdf_url, exc)
+        return None
+
+    if not captured.pdf:
+        logger.warning(
+            "Browser fallback found no PDF at %s (status=%s)", "resolved URL", captured.status,
+        )
+        return None
+
+    if expected_title or expected_doi:
+        matches = await asyncio.to_thread(
+            _pdf_matches_expected, captured.pdf, expected_title, expected_doi,
+        )
+        if not matches:
+            logger.warning("Browser-fetched PDF could not be verified against the expected paper")
+            return None
+
+    output_name = f"{_safe_filename(filename_hint)}.pdf"
+    output_path = os.path.join(save_path, output_name)
+    try:
+        os.makedirs(save_path, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            prefix=f".{output_name}.",
+            suffix=".part",
+            dir=save_path,
+            delete=False,
+        ) as file_obj:
+            temporary_path = file_obj.name
+            file_obj.write(captured.pdf)
+        os.replace(temporary_path, output_path)
+        return output_path
+    except Exception as exc:
+        logger.warning("Could not save browser-fetched PDF: %s", exc)
+        return None
+
+
+async def _download_from_url_plain(
+    pdf_url: str,
+    save_path: str,
+    filename_hint: str = "paper",
+    expected_title: str = "",
+    expected_doi: str = "",
 ) -> Optional[str]:
     """Download and, when identity hints are present, verify a fallback PDF."""
     if not pdf_url:
@@ -515,9 +600,27 @@ async def _try_repository_fallback(
     attempted_urls: set[str] = set()
 
     for repo_name, searcher in repository_searchers:
+        repo_timed_out = False
         for query in query_candidates:
+            if repo_timed_out:
+                break
             try:
-                papers = await asyncio.to_thread(searcher.search, query, max_results=3)
+                papers = await asyncio.wait_for(
+                    asyncio.to_thread(searcher.search, query, max_results=3),
+                    timeout=REPOSITORY_SEARCH_TIMEOUT_SECONDS,
+                )
+            except asyncio.TimeoutError:
+                # A dead or hanging provider must not stall the whole chain.
+                repo_timed_out = True
+                repository_errors.append(
+                    f"{repo_name}: timed out after {REPOSITORY_SEARCH_TIMEOUT_SECONDS:g}s"
+                )
+                logger.warning(
+                    "Repository %s search timed out after %ss; skipping it",
+                    repo_name,
+                    REPOSITORY_SEARCH_TIMEOUT_SECONDS,
+                )
+                continue
             except Exception as exc:
                 repository_errors.append(f"{repo_name}:{exc}")
                 continue
@@ -1299,6 +1402,7 @@ async def download_with_fallback(
             unpaywall_result = await _download_from_url(
                 unpaywall_url, save_path, f"unpaywall_{normalized_doi}",
                 expected_title=title, expected_doi=normalized_doi,
+                browser_fallback=True,
             )
             if unpaywall_result:
                 return unpaywall_result
