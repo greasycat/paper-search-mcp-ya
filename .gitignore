@@ -127,6 +127,8 @@ celerybeat.pid
 # Environments
 .env
 !.env.example
+custom_provider.key
+custom_provider.password
 .venv
 env/
 venv/
@@ -173,3 +175,8 @@ cython_debug/
 ./test_downloads
 downloads/
 test_downloads/
+
+# Node.js (dsh bundle development)
+dsh/node_modules/
+dsh/npm-debug.log*
+dsh/.npm/
