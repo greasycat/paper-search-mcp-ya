@@ -146,6 +146,73 @@ class TestChallengeDetection(unittest.TestCase):
             self.assertEqual(got, expected)
 
 
+class TestPdfCandidates(unittest.TestCase):
+    PROXY = "https://www-sciencedirect-com.ezproxy3.library.arizona.edu"
+    LANDING = PROXY + "/science/article/pii/S0092867426014455?via%3Dihub"
+    MAIN = PROXY + "/science/article/pii/S0092867426014455/pdfft?md5=abc&pid=1-s2.0-S0092867426014455-main.pdf"
+    SUPPLEMENT = ("https://ars-els-cdn-com.ezproxy3.library.arizona.edu/content/image/"
+                  "1-s2.0-S0092867426014455-mmc1.pdf")
+    RELATED = PROXY + "/science/article/pii/S0092867424009188/pdfft?md5=def&pid=1-s2.0-S0092867424009188-main.pdf"
+    HTML = f"""<title>Paper</title>
+        <a href="{SUPPLEMENT}">Download Acrobat PDF file (10MB)</a>
+        <a href="/science/article/pii/S0092867426014455/pdfft?md5=abc&pid=1-s2.0-S0092867426014455-main.pdf">View PDF</a>
+        <a href="/science/article/pii/S0092867424009188/pdfft?md5=def&pid=1-s2.0-S0092867424009188-main.pdf">View PDF</a>"""
+
+    def test_unproxied_host_and_site(self):
+        self.assertEqual(institutional._unproxied_host("www-sciencedirect-com.ezproxy3.library.arizona.edu"),
+                         "www.sciencedirect.com")
+        # Proxies that double literal hyphens ("www.wiley-vch.de").
+        self.assertEqual(institutional._unproxied_host("www-wiley--vch-de.ezproxy.example.edu"), "www.wiley-vch.de")
+        self.assertEqual(institutional._site(self.LANDING), "sciencedirect.com")
+        # UA's EZproxy writes ars.els-cdn.com as "ars-els-cdn-com": not the article's site either way.
+        self.assertNotEqual(institutional._site(self.SUPPLEMENT), "sciencedirect.com")
+        self.assertEqual(institutional._site("https://ezproxy.library.arizona.edu/login"), "arizona.edu")
+
+    def test_supplements(self):
+        for url in (self.SUPPLEMENT,
+                    "https://static-content.springer.com/esm/art%3A10.1038/x/MediaObjects/41586_2026_1_MOESM1_ESM.pdf",
+                    "https://www.cell.com/cms/attachment/abc/mmc2.pdf",
+                    "https://pubs.acs.org/doi/suppl/10.1021/jacs.1c00001/suppl_file/ja1c00001_si_001.pdf"):
+            self.assertTrue(institutional._is_supplement(url), url)
+        for url in (self.MAIN, "https://www.nature.com/articles/s41586-026-00001-x.pdf",
+                    "https://pubs.acs.org/doi/pdf/10.1021/jacs.1c00001"):
+            self.assertFalse(institutional._is_supplement(url), url)
+
+    def test_article_keys(self):
+        keys = institutional.article_keys(self.LANDING, "https://doi.org/10.1016/j.cell.2026.11.031")
+        self.assertIn("10.1016/j.cell.2026.11.031", keys)
+        self.assertIn("s0092867426014455", keys)
+        self.assertEqual(institutional.article_keys("https://www.cell.com/cell/fulltext/S0092-8674(26)01445-5"),
+                         ["s0092-8674(26)01445-5"])
+        self.assertEqual(institutional.article_keys("https://ieeexplore.ieee.org/document/8123456/"), ["8123456"])
+
+    def test_candidates_skip_supplements_and_other_papers(self):
+        try:
+            from playwright.async_api import async_playwright
+        except ImportError:
+            self.skipTest("playwright not installed")
+        import asyncio
+
+        async def run():
+            async with async_playwright() as p:
+                try:
+                    browser = await p.chromium.launch()
+                except Exception as exc:
+                    self.skipTest(f"chromium not installed: {exc}")
+                page = await browser.new_page()
+                await page.route("**/*", lambda route: route.fulfill(content_type="text/html", body=self.HTML))
+                await page.goto(self.LANDING)
+                keys = institutional.article_keys(page.url, "10.1016/j.cell.2026.11.031")
+                with_keys = await institutional._pdf_candidates(page, keys)
+                without_keys = await institutional._pdf_candidates(page)
+                await browser.close()
+                return with_keys, without_keys
+
+        with_keys, without_keys = asyncio.run(run())
+        self.assertEqual(with_keys, [self.MAIN])
+        self.assertEqual(without_keys, [self.MAIN, self.RELATED])
+
+
 class TestPageState(unittest.TestCase):
     """Auto-finish depends on classifying pages; check it on synthetic pages."""
 

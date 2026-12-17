@@ -65,7 +65,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Tuple
-from urllib.parse import quote, urljoin, urlparse
+from urllib.parse import quote, unquote, urljoin, urlparse
 
 from .config import get_env
 from .virtual_display import (
@@ -106,6 +106,23 @@ PDF_LINK_SELECTORS = (
 )
 
 MAX_PDF_CANDIDATES = 8
+
+# Supplementary-material files (Elsevier "mmc1.pdf", Springer "_MOESM1_ESM.pdf",
+# "suppl"/"supplementary" paths, Cell Press "/attachment/" files). Never the article.
+SUPPLEMENT_URL_PATTERN = re.compile(
+    r"(?:[-_/]mmc\d+\.|_moesm\d+|_esm\.|suppl|/attachment/|[-_]si[-_]?\d*\.pdf|/doi/suppl/)",
+    re.IGNORECASE,
+)
+
+# EZproxy "proxy by hostname" label, e.g. "www-sciencedirect-com" in
+# "www-sciencedirect-com.ezproxy3.library.arizona.edu".
+_EZPROXY_LABEL = re.compile(r"^ezproxy\d*$", re.IGNORECASE)
+
+# Last path segments that name a page type, not the article.
+_GENERIC_PATH_SEGMENTS = {
+    "abstract", "full", "fulltext", "html", "article", "articles", "abs", "pdf", "epdf",
+    "summary", "references", "figures", "main", "index", "view", "content",
+}
 
 # Bot-check / CAPTCHA markers, by vendor.
 CHALLENGE_SELECTORS = {
@@ -857,23 +874,69 @@ def _looks_like_login(url: str, has_password_field: bool) -> bool:
     return any(hint in haystack for hint in LOGIN_URL_HINTS)
 
 
+def _unproxied_host(host: str) -> str:
+    """Undo EZproxy hostname proxying.
+
+    "www-sciencedirect-com.ezproxy3.library.arizona.edu" -> "www.sciencedirect.com"
+    (EZproxy writes "." as "-" and a literal "-" as "--"). Other hosts are returned as is.
+    """
+    labels = host.lower().split(".")
+    if len(labels) >= 3 and _EZPROXY_LABEL.match(labels[1]) and "-" in labels[0]:
+        return labels[0].replace("--", "\0").replace("-", ".").replace("\0", "-")
+    return host.lower()
+
+
 def _site(url: str) -> str:
-    """Rough registrable domain ("www.cell.com" -> "cell.com")."""
-    host = (urlparse(url).hostname or "").lower()
+    """Rough registrable domain ("www.cell.com" -> "cell.com"), seen through EZproxy."""
+    host = _unproxied_host(urlparse(url).hostname or "")
     parts = host.split(".")
     if len(parts) >= 3 and len(parts[-1]) == 2 and parts[-2] in ("co", "ac", "com", "org", "net", "edu", "gov"):
         return ".".join(parts[-3:])
     return ".".join(parts[-2:])
 
 
-async def _pdf_candidates(page: Any) -> List[str]:
+def _is_supplement(url: str) -> bool:
+    return bool(SUPPLEMENT_URL_PATTERN.search(unquote(urlparse(url).path)))
+
+
+def article_keys(landing_url: str, identifier: str = "") -> List[str]:
+    """Strings a link to this article's own PDF should contain: its DOI and
+    the article id at the end of the landing page's path (PII, arnumber, ...)."""
+    keys: List[str] = []
+    for text in (identifier, unquote(landing_url)):
+        match = re.search(r"10\.\d{4,9}/[^\s?#&\"'<>]+", text or "")
+        if match:
+            keys.append(match.group(0).rstrip("/.").lower())
+    segments = [s for s in unquote(urlparse(landing_url).path).split("/") if s]
+    for segment in reversed(segments):
+        if segment.lower() in _GENERIC_PATH_SEGMENTS:
+            continue
+        if len(segment) >= 5 and re.search(r"\d", segment):
+            keys.append(segment.lower())
+        break
+    # Dedupe, longest first.
+    return sorted(set(keys), key=len, reverse=True)
+
+
+def _is_own_article(url: str, keys: List[str]) -> bool:
+    haystack = unquote(url).lower()
+    return any(key in haystack for key in keys)
+
+
+async def _pdf_candidates(page: Any, keys: Optional[List[str]] = None) -> List[str]:
+    """PDF links on ``page``, best first.
+
+    Supplementary files are never returned. With ``keys`` (see
+    :func:`article_keys`), plain links must also name this article, so PDFs of
+    cited or related papers listed on the page are skipped.
+    """
     candidates: List[str] = []
 
     def _add(href: Optional[str]) -> None:
         if not href:
             return
         absolute = urljoin(page.url, href.strip())
-        if absolute.startswith("http") and absolute not in candidates:
+        if absolute.startswith("http") and absolute not in candidates and not _is_supplement(absolute):
             candidates.append(absolute)
 
     try:
@@ -887,13 +950,20 @@ async def _pdf_candidates(page: Any) -> List[str]:
                 if value and "pdf" in value.lower():
                     _add(value)
         # Plain links can point at other papers (e.g. PDFs in the reference
-        # list), so only follow links on the article's own site.
+        # list), so only follow links on the article's own site, and with
+        # keys only links that name this article.
         page_site = _site(page.url)
         for selector in PDF_LINK_SELECTORS:
             for element in await page.query_selector_all(selector):
                 href = await element.get_attribute("href")
-                if href and _site(urljoin(page.url, href.strip())) == page_site:
-                    _add(href)
+                if not href:
+                    continue
+                absolute = urljoin(page.url, href.strip())
+                if _site(absolute) != page_site:
+                    continue
+                if keys and not _is_own_article(absolute, keys):
+                    continue
+                _add(href)
     except Exception as exc:
         logger.debug("Failed to collect PDF candidates: %s", exc)
 
@@ -1136,8 +1206,9 @@ async def _capture_pdf(context: Any, start_url: str, timeout_ms: int, challenge_
             return CaptureResult(None, page.url, "login_required")
 
         landing_url = page.url
+        keys = article_keys(landing_url, unquote(start_url))
         last_challenge: Optional[str] = None
-        for candidate in await _pdf_candidates(page):
+        for candidate in await _pdf_candidates(page, keys):
             pdf = await _fetch_pdf_bytes(context, candidate, landing_url)
             if pdf:
                 return CaptureResult(pdf, candidate, "ok")
@@ -1149,7 +1220,7 @@ async def _capture_pdf(context: Any, start_url: str, timeout_ms: int, challenge_
             pdf = await _caught() or await _fetch_in_page(page, page.url)
             if pdf:
                 return CaptureResult(pdf, candidate, "ok")
-            for inner in await _pdf_candidates(page):
+            for inner in await _pdf_candidates(page, keys):
                 pdf = await _fetch_pdf_bytes(context, inner, candidate)
                 if pdf:
                     return CaptureResult(pdf, inner, "ok")
